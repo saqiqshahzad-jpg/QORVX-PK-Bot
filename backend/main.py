@@ -6,7 +6,8 @@ import re
 import logging
 import requests
 from fastapi import FastAPI, Request, BackgroundTasks
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, JSONResponse
+import threading
 from groq import Groq
 from openai import OpenAI
 from google.oauth2.service_account import Credentials
@@ -28,6 +29,8 @@ app = FastAPI()
 MY_VERIFY_TOKEN = os.getenv("MY_VERIFY_TOKEN", "qorvx_pk_secret")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL")
+UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN")
 WHATSAPP_API_VERSION = "v25.0"
 
 # ── API Key Pools (Key 1 = primary, Key 2 = rotation backup) ───────────────────────────
@@ -2263,6 +2266,84 @@ def chat_completion_fallback(messages: list):
 
 
 # =========================================================================================
+# RATE LIMITER (Upstash Redis REST API + In-Memory Sliding Window Fallback)
+# =========================================================================================
+class RateLimiter:
+    """Enterprise rate limiter supporting Upstash Redis REST API with an ultra-fast,
+    thread-safe in-memory sliding window fallback.
+    Protects both HTTP endpoints (by IP) and WhatsApp processing (by Phone Number).
+    """
+    def __init__(self, upstash_url: str = None, upstash_token: str = None):
+        self.upstash_url = (upstash_url or "").rstrip("/")
+        self.upstash_token = upstash_token
+        self.use_redis = bool(self.upstash_url and self.upstash_token)
+        self._memory_store = {}
+        self._warn_cooldown = {}
+        self._lock = threading.Lock()
+        if self.use_redis:
+            logger.info("🛡️ RateLimiter: Initialized with Upstash Redis backend.")
+        else:
+            logger.info("🛡️ RateLimiter: Initialized with in-memory sliding window backend.")
+
+    def is_allowed(self, key: str, max_requests: int = 10, window_seconds: int = 60) -> tuple:
+        now = time.time()
+        
+        # 1. Try Upstash Redis REST API if configured
+        if self.use_redis:
+            try:
+                redis_key = f"ratelimit:{key}"
+                url = f"{self.upstash_url}/pipeline"
+                headers = {"Authorization": f"Bearer {self.upstash_token}"}
+                commands = [
+                    ["INCR", redis_key],
+                    ["EXPIRE", redis_key, str(window_seconds)]
+                ]
+                res = requests.post(url, headers=headers, json=commands, timeout=2.0)
+                if res.status_code == 200:
+                    resp_json = res.json()
+                    current_count = resp_json[0].get("result", 1)
+                    return (current_count <= max_requests, current_count)
+            except Exception as e:
+                logger.warning(f"⚠️ Upstash Redis ping failed: {e}. Falling back to in-memory store.")
+
+        # 2. In-Memory Thread-Safe Sliding Window Fallback
+        with self._lock:
+            timestamps = self._memory_store.get(key, [])
+            cutoff = now - window_seconds
+            valid_timestamps = [t for t in timestamps if t > cutoff]
+            
+            if len(valid_timestamps) >= max_requests:
+                self._memory_store[key] = valid_timestamps
+                return (False, len(valid_timestamps) + 1)
+            
+            valid_timestamps.append(now)
+            self._memory_store[key] = valid_timestamps
+            
+            # Periodically sweep memory if over 500 active tracking keys
+            if len(self._memory_store) > 500:
+                self._cleanup_stale_keys(cutoff)
+                
+            return (True, len(valid_timestamps))
+
+    def should_warn_user(self, phone: str, cooldown_seconds: int = 60) -> bool:
+        """Ensures rate-limited users are sent at most ONE warning message per cooldown period."""
+        now = time.time()
+        with self._lock:
+            last_warn = self._warn_cooldown.get(phone, 0)
+            if now - last_warn > cooldown_seconds:
+                self._warn_cooldown[phone] = now
+                return True
+            return False
+
+    def _cleanup_stale_keys(self, cutoff: float):
+        keys_to_delete = [k for k, v in self._memory_store.items() if not v or v[-1] < cutoff]
+        for k in keys_to_delete:
+            del self._memory_store[k]
+
+rate_limiter = RateLimiter(UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN)
+
+
+# =========================================================================================
 # WEBHOOK ENDPOINTS & DISPATCHER
 # =========================================================================================
 @app.get('/')
@@ -2277,7 +2358,23 @@ def verify_webhook(request: Request):
 
 @app.post('/webhook')
 async def receive_webhook(request: Request, bg_tasks: BackgroundTasks):
-    data = await request.json()
+    client_ip = request.headers.get("x-forwarded-for")
+    if client_ip:
+        client_ip = client_ip.split(",")[0].strip()
+    else:
+        client_ip = request.client.host if request.client else "unknown"
+
+    # Layer 1: HTTP IP Rate Limiter (Protects server from external DDoS / scrapers)
+    allowed, req_count = rate_limiter.is_allowed(f"ip:{client_ip}", max_requests=120, window_seconds=60)
+    if not allowed:
+        logger.warning(f"🚨 HTTP Rate limit exceeded for IP {client_ip} ({req_count} reqs in 60s). Returning 429.")
+        return JSONResponse(status_code=429, content={"detail": "Too many requests. Please slow down."})
+
+    try:
+        data = await request.json()
+    except Exception:
+        return PlainTextResponse(content="Bad Request", status_code=400)
+
     bg_tasks.add_task(process_whatsapp_data, data)
     return PlainTextResponse(content="OK")
 
@@ -2322,6 +2419,16 @@ def process_whatsapp_data(data: dict):
                 PROCESSED_MSG_IDS[msg_id] = now
                 stale = [k for k, v in PROCESSED_MSG_IDS.items() if now - v > 300]
                 for k in stale: del PROCESSED_MSG_IDS[k]
+                
+                # Layer 2: Per-Phone Rate Limiter (Protects AI, Whisper, Supabase & Google Sheets from abuse)
+                phone_key = f"phone:{from_number}"
+                allowed, req_count = rate_limiter.is_allowed(phone_key, max_requests=10, window_seconds=60)
+                if not allowed:
+                    logger.warning(f"🚨 Rate limit exceeded for {from_number} ({req_count} msgs in 60s). Skipping heavy processing.")
+                    if rate_limiter.should_warn_user(from_number, cooldown_seconds=60):
+                        warning_text = "Janab, aap bohat tezi se messages bhej rahe hain. ⏳ Baraye meharbani kuch lamhay intezar karein taake main aapki behtar madad kar sakun."
+                        send_whatsapp_text(tenant_id, from_number, warning_text, wa_token)
+                    continue
                 
                 msg_body, btn_id = "", ""
                 msg_type = msg.get("type")
