@@ -8,6 +8,8 @@ import requests
 from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import PlainTextResponse, JSONResponse
 import threading
+import hmac
+import hashlib
 from groq import Groq
 from openai import OpenAI
 from google.oauth2.service_account import Credentials
@@ -31,6 +33,7 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL")
 UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+META_APP_SECRET = os.getenv("META_APP_SECRET") or os.getenv("WHATSAPP_APP_SECRET") or os.getenv("APP_SECRET")
 WHATSAPP_API_VERSION = "v25.0"
 
 # ── API Key Pools (Key 1 = primary, Key 2 = rotation backup) ───────────────────────────
@@ -2344,6 +2347,38 @@ rate_limiter = RateLimiter(UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN)
 
 
 # =========================================================================================
+# META WEBHOOK HMAC-SHA256 SIGNATURE VERIFICATION
+# =========================================================================================
+def verify_meta_signature(raw_body: bytes, signature_header: str | None, app_secret: str | None) -> tuple:
+    """Verifies that the incoming webhook request genuinely originated from Meta (Facebook/WhatsApp)
+    using HMAC-SHA256 signature with the Meta App Secret.
+    Returns (is_valid: bool, reason: str).
+    """
+    if not app_secret:
+        # Permissive notice: If developer hasn't configured META_APP_SECRET yet in .env/Render,
+        # we log a notice so legitimate live traffic is not broken prior to adding the key.
+        return (True, "SKIPPED_NO_SECRET")
+
+    if not signature_header:
+        return (False, "Missing X-Hub-Signature-256 header")
+
+    if not signature_header.startswith("sha256="):
+        return (False, "Invalid signature header format (expected sha256=...)")
+
+    expected_hash = signature_header.split("sha256=", 1)[1].strip()
+    computed_hash = hmac.new(
+        app_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(computed_hash, expected_hash):
+        return (False, "HMAC signature mismatch")
+
+    return (True, "VALID")
+
+
+# =========================================================================================
 # WEBHOOK ENDPOINTS & DISPATCHER
 # =========================================================================================
 @app.get('/')
@@ -2351,12 +2386,14 @@ def root():
     return PlainTextResponse(content="QORVX PK Bot is running!")
 
 @app.get('/webhook')
+@app.get('/api/whatsapp-webhook')
 def verify_webhook(request: Request):
     if request.query_params.get("hub.verify_token") == MY_VERIFY_TOKEN:
         return PlainTextResponse(content=str(request.query_params.get("hub.challenge")))
     return PlainTextResponse(content="Error", status_code=403)
 
 @app.post('/webhook')
+@app.post('/api/whatsapp-webhook')
 async def receive_webhook(request: Request, bg_tasks: BackgroundTasks):
     client_ip = request.headers.get("x-forwarded-for")
     if client_ip:
@@ -2370,10 +2407,20 @@ async def receive_webhook(request: Request, bg_tasks: BackgroundTasks):
         logger.warning(f"🚨 HTTP Rate limit exceeded for IP {client_ip} ({req_count} reqs in 60s). Returning 429.")
         return JSONResponse(status_code=429, content={"detail": "Too many requests. Please slow down."})
 
+    # Read raw body bytes once for HMAC verification and JSON parsing
+    raw_body = await request.body()
+
+    # Layer 2: Meta HMAC-SHA256 Signature Verification (Blocks fake Postman / script payloads)
+    signature_header = request.headers.get("X-Hub-Signature-256")
+    is_valid, reason = verify_meta_signature(raw_body, signature_header, META_APP_SECRET)
+    if not is_valid:
+        logger.warning(f"🚨 [HMAC REJECT] Unauthorized webhook request from IP {client_ip}: {reason}. Dropping request.")
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized: Invalid or missing X-Hub-Signature-256."})
+
     try:
-        data = await request.json()
+        data = json.loads(raw_body.decode("utf-8"))
     except Exception:
-        return PlainTextResponse(content="Bad Request", status_code=400)
+        return PlainTextResponse(content="Bad Request: Invalid JSON", status_code=400)
 
     bg_tasks.add_task(process_whatsapp_data, data)
     return PlainTextResponse(content="OK")
