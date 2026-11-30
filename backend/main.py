@@ -4,19 +4,20 @@ import time
 import json
 import re
 import logging
+import asyncio
 import requests
-from fastapi import FastAPI, Request, BackgroundTasks
+from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
 import threading
 import hmac
 import hashlib
 from groq import Groq
 from openai import OpenAI
-from google.oauth2.service_account import Credentials
 import gspread
 from dotenv import load_dotenv
 
-# Load environment variables from .env
+# Load environment variables from .env (supports root .env and backend/.env locally)
+load_dotenv()
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 # =========================================================================================
@@ -203,21 +204,21 @@ def download_audio_and_transcribe(audio_id: str, token: str):
     headers = {"Authorization": f"Bearer {token}"}
     try:
         res = requests.get(url, headers=headers, timeout=10)
-        if res.status_code != 200: return None
+        if res.status_code != 200:
+            return None
         media_url = res.json().get("url")
+        if not media_url:
+            return None
         media_res = requests.get(media_url, headers=headers, timeout=15)
-        
-        file_path = f"/tmp/{audio_id}.ogg"
-        with open(file_path, "wb") as f:
-            f.write(media_res.content)
-            
+        media_res.raise_for_status()
+
         if groq_client:
-            with open(file_path, "rb") as file:
-                transcription = groq_client.audio.transcriptions.create(
-                    file=(file_path, file.read()), 
-                    model="whisper-large-v3",
-                    prompt="The audio is in Urdu or English regarding real estate. If it is just background noise, silence, or unintelligible, do not hallucinate, just return empty text."
-                )
+            # Process audio strictly in memory (zero local filesystem writes for serverless compatibility)
+            transcription = groq_client.audio.transcriptions.create(
+                file=(f"{audio_id}.ogg", media_res.content),
+                model="whisper-large-v3",
+                prompt="The audio is in Urdu or English regarding real estate. If it is just background noise, silence, or unintelligible, do not hallucinate, just return empty text."
+            )
             return transcription.text
     except Exception as e:
         logger.error(f"Audio processing failed: {e}")
@@ -313,18 +314,18 @@ LOCATION_CLUSTERS = {
 class GoogleSheetCRM:
     def __init__(self, sheet_id: str):
         self.sheet_id = sheet_id
+        self.client = None
         try:
             creds_env = os.getenv("GOOGLE_CREDENTIALS")
             if creds_env:
-                try:
-                    creds_dict = json.loads(creds_env)
-                    self.client = gspread.service_account_from_dict(creds_dict)
-                except Exception as parse_err:
-                    logger.error(f"Failed to parse GOOGLE_CREDENTIALS: {parse_err}")
-                    self.client = gspread.service_account()
-            else:
+                creds_dict = json.loads(creds_env)
+                self.client = gspread.service_account_from_dict(creds_dict)
+            elif os.path.exists(os.path.expanduser("~/.config/gspread/service_account.json")):
                 self.client = gspread.service_account()
-                
+            else:
+                logger.warning("⚠️ GOOGLE_CREDENTIALS env var not configured; GoogleSheetCRM disabled.")
+                return
+
             try:
                 self.doc = self.client.open_by_key(sheet_id)
             except Exception:
@@ -2383,18 +2384,18 @@ def verify_meta_signature(raw_body: bytes, signature_header: str | None, app_sec
 # =========================================================================================
 @app.get('/')
 def root():
-    return PlainTextResponse(content="QORVX PK Bot is running!")
+    return {"status": "ok"}
 
 @app.get('/webhook')
 @app.get('/api/whatsapp-webhook')
 def verify_webhook(request: Request):
     if request.query_params.get("hub.verify_token") == MY_VERIFY_TOKEN:
-        return PlainTextResponse(content=str(request.query_params.get("hub.challenge")))
+        return PlainTextResponse(content=str(request.query_params.get("hub.challenge") or ""))
     return PlainTextResponse(content="Error", status_code=403)
 
 @app.post('/webhook')
 @app.post('/api/whatsapp-webhook')
-async def receive_webhook(request: Request, bg_tasks: BackgroundTasks):
+async def receive_webhook(request: Request):
     client_ip = request.headers.get("x-forwarded-for")
     if client_ip:
         client_ip = client_ip.split(",")[0].strip()
@@ -2422,7 +2423,9 @@ async def receive_webhook(request: Request, bg_tasks: BackgroundTasks):
     except Exception:
         return PlainTextResponse(content="Bad Request: Invalid JSON", status_code=400)
 
-    bg_tasks.add_task(process_whatsapp_data, data)
+    # Await full processing inside a worker thread before returning 200 OK
+    # so serverless runtimes (e.g. Vercel) do not freeze execution mid-flight.
+    await asyncio.to_thread(process_whatsapp_data, data)
     return PlainTextResponse(content="OK")
 
 def process_whatsapp_data(data: dict):
