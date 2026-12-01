@@ -6,6 +6,7 @@ import re
 import logging
 import asyncio
 import requests
+from urllib.parse import quote
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
 import threading
@@ -29,7 +30,7 @@ logger = logging.getLogger("QORVX_PK")
 app = FastAPI()
 
 # ENV VARS (Assume configured in deployment)
-MY_VERIFY_TOKEN = os.getenv("MY_VERIFY_TOKEN", "qorvx_pk_secret")
+MY_VERIFY_TOKEN = os.getenv("MY_VERIFY_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL")
@@ -53,7 +54,7 @@ OPENROUTER_API_KEY = OPENROUTER_KEYS[0] if OPENROUTER_KEYS else None
 def _make_groq_clients():
     clients = []
     for k in GROQ_KEYS:
-        try: clients.append(Groq(api_key=k))
+        try: clients.append(Groq(api_key=k, max_retries=0))
         except: pass
     return clients
 
@@ -70,8 +71,13 @@ def get_supabase_headers():
 
 def get_tenant_config(tenant_id: str):
     try:
-        url = f"{SUPABASE_URL}/rest/v1/vencode_tenants?tenant_id=eq.{tenant_id}&select=*"
-        res = requests.get(url, headers=get_supabase_headers(), timeout=10)
+        url = f"{SUPABASE_URL}/rest/v1/vencode_tenants"
+        res = requests.get(
+            url,
+            headers=get_supabase_headers(),
+            params={"tenant_id": f"eq.{tenant_id}", "select": "*"},
+            timeout=10
+        )
         logger.info(f"🔍 Supabase tenant fetch status: {res.status_code} | tenant_id={tenant_id}")
         if res.status_code == 200 and res.json():
             return res.json()[0]
@@ -79,48 +85,51 @@ def get_tenant_config(tenant_id: str):
         logger.error(f"Supabase Tenant fetch failed: {e}")
     return {}
 
-def get_user_session(phone: str, tenant_id: str):
-    default_session = {
+def _default_session():
+    return {
         "purpose": None, "property_type": None, "bhk": None, "size": None, "location": None, 
-        "budget": None, "user_name": None, "state": None, "funnel_state": None, 
+        "budget": None, "budget_min": None, "budget_is_range": False,
+        "user_name": None, "state": None, "funnel_state": None, 
         "awaiting_confirmation": False, "search_confirmed": False, "chat_history": [], 
         "active_property": None, "sent_properties": [], "archived_intents": [], "last_interaction": time.time(),
         "name_confirm_pending": False, "pending_new_name": None, "name_last_changed": 0,
-        "sub_location": None, "sub_location_pending": False, "sub_location_prompt": None
+        "sub_location": None, "sub_location_pending": False, "sub_location_prompt": None,
+        "recommended_property": None, "processed_msg_ids": []
     }
+
+def get_user_session(phone: str, tenant_id: str):
     try:
-        url = f"{SUPABASE_URL}/rest/v1/user_sessions?phone_number=eq.{phone}&tenant_id=eq.{tenant_id}&select=*"
-        res = requests.get(url, headers=get_supabase_headers(), timeout=10)
-        if res.status_code == 200 and res.json():
-            data = res.json()[0].get("session_data", {})
-            return {**default_session, **data}
+        url = f"{SUPABASE_URL}/rest/v1/user_sessions"
+        res = requests.get(
+            url,
+            headers=get_supabase_headers(),
+            params={"phone_number": f"eq.{phone}", "tenant_id": f"eq.{tenant_id}", "select": "*"},
+            timeout=10
+        )
+        res.raise_for_status()
+        rows = res.json()
+        if rows:
+            data = rows[0].get("session_data", {})
+            return {**_default_session(), **data}
+        return _default_session()
     except Exception as e:
         logger.error(f"Supabase Session fetch failed: {e}")
-    return default_session
+        return None
 
 def save_user_session(phone: str, tenant_id: str, session: dict):
     if not isinstance(session, dict):
         logger.error(f"save_user_session: session must be dict, got {type(session)}")
-        return
+        return False
 
-    # Defensive Guard: Only protect against completely empty or wiped-out session dictionaries (e.g. {} or {"last_interaction": ...})
+    # Defensive Guard: Protect against completely empty session dictionaries
     non_meta_keys = [k for k in session.keys() if k not in ["last_interaction"]]
     if len(non_meta_keys) == 0:
         logger.warning(f"⚠️ save_user_session called with empty session for {phone}. Fetching existing database session to prevent complete wipeout!")
-        try:
-            existing = get_user_session(phone, tenant_id)
-            session = {**existing, **session}
-        except Exception as merge_err:
-            logger.error(f"Failed to merge existing session in save_user_session: {merge_err}")
-
-    # Preserve user_name if already known in DB and incoming session has user_name as None
-    if session.get("user_name") is None:
-        try:
-            existing = get_user_session(phone, tenant_id)
-            if existing.get("user_name"):
-                session["user_name"] = existing["user_name"]
-        except Exception:
-            pass
+        existing = get_user_session(phone, tenant_id)
+        if not existing:
+            logger.error(f"❌ Aborting empty session save for {phone}: could not fetch existing session.")
+            return False
+        session = {**existing, **session}
 
     session["last_interaction"] = time.time()
     payload = {"phone_number": phone, "tenant_id": tenant_id, "session_data": session}
@@ -128,9 +137,18 @@ def save_user_session(phone: str, tenant_id: str, session: dict):
         url = f"{SUPABASE_URL}/rest/v1/user_sessions"
         headers = get_supabase_headers()
         headers["Prefer"] = "resolution=merge-duplicates"
-        requests.post(url, headers=headers, json=payload, timeout=10)
+        res = requests.post(
+            url,
+            params={"on_conflict": "phone_number,tenant_id"},
+            headers=headers,
+            json=payload,
+            timeout=10
+        )
+        res.raise_for_status()
+        return True
     except Exception as e:
         logger.error(f"Supabase Session save failed: {e}")
+        return False
 
 def save_chat_history(phone: str, tenant_id: str, role: str, content: str):
     payload = {"phone_number": phone, "tenant_id": tenant_id, "role": role, "content": content}
@@ -178,26 +196,36 @@ def send_whatsapp_image(tenant_id: str, phone: str, image_url: str, caption: str
 def send_whatsapp_buttons(tenant_id: str, phone: str, text: str, buttons: list, token: str):
     url = f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{tenant_id}/messages"
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    
+    body_text = str(text or "")[:1024]
+
     actions = []
     for btn in buttons:
         if isinstance(btn, dict):
-            btn_id = btn["id"]
-            title = btn["title"]
+            btn_id = str(btn["id"])
+            title = str(btn["title"])[:20]
         else:
-            btn_id = f"btn_{btn.lower().replace(' ', '_').strip('🏠🏢🤝➕')}"
-            title = btn
+            raw_title = str(btn)
+            btn_id = f"btn_{raw_title.lower().replace(' ', '_').strip('🏠🏢🤝➕')}"
+            title = raw_title[:20]
         actions.append({"type": "reply", "reply": {"id": btn_id, "title": title}})
-    
+
     payload = {
         "messaging_product": "whatsapp", "to": phone, "type": "interactive",
         "interactive": {
             "type": "button",
-            "body": {"text": text},
+            "body": {"text": body_text},
             "action": {"buttons": actions[:3]}
         }
     }
-    requests.post(url, headers=headers, json=payload, timeout=10)
+    try:
+        res = requests.post(url, headers=headers, json=payload, timeout=10)
+        if res.status_code != 200:
+            logger.error(f"WA Buttons Send Failed ({res.status_code}): {res.text[:250]} — falling back to text.")
+            return send_whatsapp_text(tenant_id, phone, body_text, token)
+        return res.json().get("messages", [{}])[0].get("id")
+    except Exception as e:
+        logger.error(f"WA Buttons Send Exception: {e} — falling back to text.")
+        return send_whatsapp_text(tenant_id, phone, body_text, token)
 
 def download_audio_and_transcribe(audio_id: str, token: str):
     url = f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{audio_id}"
@@ -212,14 +240,21 @@ def download_audio_and_transcribe(audio_id: str, token: str):
         media_res = requests.get(media_url, headers=headers, timeout=15)
         media_res.raise_for_status()
 
-        if groq_client:
-            # Process audio strictly in memory (zero local filesystem writes for serverless compatibility)
-            transcription = groq_client.audio.transcriptions.create(
-                file=(f"{audio_id}.ogg", media_res.content),
-                model="whisper-large-v3",
-                prompt="Karachi real estate Urdu: Gulshan-e-Iqbal, Gulzar-e-Hijri, Punjabi Saudagaran, DHA, Bahria Town, Clifton, Block, Bungalow, Portion, Flat, Crore, Lakh"
-            )
-            return transcription.text
+        clients = GROQ_CLIENTS if GROQ_CLIENTS else ([groq_client] if groq_client else [])
+        for idx, gclient in enumerate(clients, 1):
+            try:
+                client_req = gclient.with_options(timeout=8.0, max_retries=0) if hasattr(gclient, "with_options") else gclient
+                # Process audio strictly in memory (zero local filesystem writes for serverless compatibility)
+                transcription = client_req.audio.transcriptions.create(
+                    file=(f"{audio_id}.ogg", media_res.content),
+                    model="whisper-large-v3",
+                    prompt="Karachi real estate Urdu: Gulshan-e-Iqbal, Gulzar-e-Hijri, Punjabi Saudagaran, DHA, Bahria Town, Clifton, Block, Bungalow, Portion, Flat, Crore, Lakh",
+                    timeout=8.0
+                )
+                return transcription.text
+            except Exception as w_err:
+                logger.warning(f"⚠️ [Whisper] Key{idx} failed: {str(w_err)[:120]}")
+                continue
     except Exception as e:
         logger.error(f"Audio processing failed: {e}")
     return None
@@ -234,14 +269,14 @@ _VOICE_DEVANAGARI_REWRITES = [
     (r'बहरिया[\s-]*टाउन', 'Bahria Town'),
     (r'क्लिफ्टन', 'Clifton'),
     (r'डिफेंस', 'Defence'),
-    (r'बंगला', 'Bungalow'),
+    (r'बंगला|बंगलो', 'Bungalow'),
     (r'पोर्शन', 'Portion'),
-    (r'फ्लैट', 'Flat'),
+    (r'फ्लैट|फ्लेट', 'Flat'),
     (r'प्लॉट', 'Plot'),
-    (r'ब्लॉक', 'Block'),
+    (r'ब्लॉक|बिलोक', 'Block'),
     (r'फेज|फेज़', 'Phase'),
     (r'कमरे|कमरों', 'rooms'),
-    (r'करोड़|करोर', 'Crore'),
+    (r'करोड़|करोर|करोड', 'Crore'),
     (r'लाख', 'Lakh'),
     (r'हज़ार|हजार', 'Hazar'),
     (r'खरीदना', 'kharidna'),
@@ -305,26 +340,49 @@ def _contains_fabricated_listings(text: str, sent_props: list) -> bool:
     if not text:
         return False
     t_low = text.lower()
-    # Allow discussion of already-sent properties when text references an actual sent property
-    if sent_props:
-        for sp in sent_props:
-            pid = str(sp.get("ID", "")).strip().lower()
-            if pid and pid != "n/a" and pid in t_low:
-                return False
 
-    # Pattern 1: Numbered or bulleted options (1., 2. or •) combined with property price/size signals
+    # Collect known real IDs (>=4 chars) and price strings from properties actually sent from Sheets
+    known_prices = set()
+    known_ids = set()
+    for sp in (sent_props or []):
+        pid = str(sp.get("ID", "")).strip().lower()
+        if pid and pid != "n/a" and len(pid) >= 4:
+            known_ids.add(pid)
+        raw_b = sp.get("Raw_Budget")
+        p_str = str(sp.get("Price", "")).strip().lower()
+        if p_str and p_str != "n/a":
+            known_prices.add(p_str)
+        if raw_b:
+            fmt_p = format_price_pk(raw_b).strip().lower()
+            if fmt_p and fmt_p != "n/a":
+                known_prices.add(fmt_p)
+
+    # Pattern 1: Multiple numbered/bulleted lines containing listing signals (prices/sizes/demand)
     numbered_items = re.findall(r'(?:^|\n)\s*(?:\*?\s*\d+[\.\)]|\*|-|•)\s+[^\n]+', text)
     listing_signals = ["crore", "lakh", "pkr", "rs ", "rs.", "sq ", "sqft", "sq ft", "sq.ft", "sqyd", "sq yd", "sq.yd", "marla", "kanal", "bhk", "demand"]
-    signal_lines = sum(1 for item in numbered_items if any(sig in item.lower() for sig in listing_signals))
-    if signal_lines >= 2:
-        return True
+    signal_items = [item for item in numbered_items if any(sig in item.lower() for sig in listing_signals)]
+    if len(signal_items) >= 2:
+        # Allow only if every price-bearing item corresponds to an actually sent property
+        unverified = 0
+        for item in signal_items:
+            ilow = item.lower()
+            has_known_id = any(re.search(rf'(?<![a-z0-9]){re.escape(kid)}(?![a-z0-9])', ilow) for kid in known_ids)
+            has_known_price = any(kp in ilow for kp in known_prices)
+            if not (has_known_id or has_known_price):
+                unverified += 1
+        if unverified > 0:
+            return True
 
     # Pattern 2: Structured single listing block fabricated by LLM (price + size + property type together)
-    has_price = bool(re.search(r'(\d+(?:\.\d+)?\s*(?:crore|lakh|cr|million)|(?:rs\.?|pkr)\s*\d[\d,]*)', t_low))
+    price_m = re.search(r'(\d+(?:\.\d+)?\s*(?:crore|lakh|cr|million)|(?:rs\.?|pkr)\s*\d[\d,]*)', t_low)
     has_size = bool(re.search(r'\b\d+\s*(?:sq\s*\.?\s*(?:ft|yd)|sqft|sqyd|gaz|guz|marla|kanal)\b', t_low))
-    has_type_word = any(w in t_low for w in ["bungalow", "portion", "flat", "apartment", "house", "plot", "villa", "ghar"])
-    if has_price and has_size and has_type_word and not sent_props:
-        return True
+    has_type_word = any(re.search(rf'\b{w}\b', t_low) for w in ["bungalow", "portion", "flat", "apartment", "house", "plot", "villa", "ghar"])
+    if price_m and has_size and has_type_word:
+        matched_price = price_m.group(1).strip()
+        price_matches_sent = any(matched_price in kp or kp in t_low for kp in known_prices)
+        id_matches_sent = any(re.search(rf'(?<![a-z0-9]){re.escape(kid)}(?![a-z0-9])', t_low) for kid in known_ids)
+        if not (price_matches_sent and id_matches_sent):
+            return True
 
     return False
 
@@ -342,6 +400,14 @@ def _build_next_question_fallback(session: dict) -> str:
     return "Janab, bas details confirm kar dein taake main Google Sheet se real options nikal kar bhej sakun! ✨"
 
 
+def _enforce_roman_urdu_reply(reply: str, is_explicit_english: bool, fallback_text: str) -> str:
+    """Block accidental Urdu Arabic/Devanagari script unless user explicitly wrote English prose."""
+    if reply and not is_explicit_english and re.search(r'[\u0600-\u06FF\u0900-\u097F]', reply):
+        logger.warning("🔒 Language Lock caught non-Roman script reply — replacing with Roman Urdu fallback.")
+        return fallback_text
+    return reply
+
+
 # =========================================================================================
 # PROFANITY FILTER
 # =========================================================================================
@@ -349,7 +415,7 @@ URDU_ABUSES = [
     "kutte", "kutta", "kuttay", "kuttwy", "kutty", "suar", "haramkhor", "harami", "gaandu", "gand",
     "ullu", "bewakoof", "gadha", "saala", "haramzada", "kamina", "kameena",
     "chutiya", "bhenchod", "madarchod", "bhosdike", "mc", "bc", "lund",
-    "randi", "kutiya", "bhosdi", "benchod", "maderchod", "behen", "chod",
+    "randi", "kutiya", "bhosdi", "benchod", "maderchod", "chod",
     "ch**d", "bh**d", "m***", "b***", "bakwaas", "ch****", "motherchod", "bhenchod", 
 ]
 
@@ -500,7 +566,7 @@ def _parse_location_query(location: str) -> tuple:
         parent = paren_m.group(1).strip()
         inside = paren_m.group(2).strip()
         # Infer prefix from first item if remaining items are numbers/letters (e.g. 'Block 2, 3')
-        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b', inside) if p.strip()]
+        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\baur\b|\bor\b', inside) if p.strip()]
         inferred_prefix = ""
         for part in parts:
             pm = re.match(r'^(block|phase|sector|precinct|no\.?)\s+([a-z0-9-]+)$', part)
@@ -519,7 +585,7 @@ def _parse_location_query(location: str) -> tuple:
         parent = inline_m.group(1).strip()
         prefix = inline_m.group(2).rstrip('.').strip()
         rest = inline_m.group(3).strip()
-        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', rest) if p.strip()]
+        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\baur\b|\bor\b|\band\b', rest) if p.strip()]
         for part in parts:
             part_clean = re.sub(rf'^{re.escape(prefix)}\s+', '', part).strip()
             if part_clean:
@@ -530,10 +596,26 @@ def _parse_location_query(location: str) -> tuple:
     return (loc_low, sub_tokens)
 
 
+def _normalize_sub_loc_text(text: str) -> str:
+    """Normalize 'Phase-5', 'Ph 5', 'Blk 2', 'Sec 11-A' into canonical spaced tokens."""
+    low = (text or "").lower()
+    low = re.sub(r'\b(?:ph|phase)[-\s]*(\d+[a-z-]*)\b', r'phase \1', low)
+    low = re.sub(r'\b(?:blk|block)[-\s]*([a-z0-9-]+)\b', r'block \1', low)
+    low = re.sub(r'\b(?:sec|sector)[-\s]*([a-z0-9-]+)\b', r'sector \1', low)
+    low = re.sub(r'\b(?:precinct)[-\s]*([a-z0-9-]+)\b', r'precinct \1', low)
+    low = re.sub(r'\bno\.?[-\s]*(\d+)\b', r'no \1', low)
+    return low
+
+
 def _match_location_row(parent_area: str, sub_tokens: list, r_society: str, r_phase: str, r_city: str) -> bool:
     comb = f"{r_society} {r_phase} {r_city}".lower()
+    comb_norm = _normalize_sub_loc_text(comb)
     if parent_area:
-        parent_aliases = _expand_area_aliases(parent_area)
+        parent_low = parent_area.lower().strip()
+        # Block plain "DHA" / "Defence" queries from matching "DHA City" unless user explicitly requested DHA City
+        if parent_low in {"dha", "defence", "defense", "defens"} and ("dha city" in comb or re.search(r'\bdck\b', comb)):
+            return False
+        parent_aliases = _expand_area_aliases(parent_low)
         parent_ok = any(
             re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', comb)
             for a in parent_aliases
@@ -542,7 +624,7 @@ def _match_location_row(parent_area: str, sub_tokens: list, r_society: str, r_ph
             return False
     if sub_tokens:
         sub_ok = any(
-            re.search(rf'(?<![a-z0-9]){re.escape(sub)}(?![0-9])', comb)
+            re.search(rf'(?<![a-z0-9]){re.escape(_normalize_sub_loc_text(sub))}(?![0-9])', comb_norm)
             for sub in sub_tokens
         )
         if not sub_ok:
@@ -556,12 +638,74 @@ def _match_property_type(requested_type: str, row_type: str) -> bool:
     row_t = (row_type or "").lower().strip()
     if not row_t:
         return False
-    parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', requested_type.lower()) if p.strip()]
+    parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\baur\b|\bor\b|\band\b', requested_type.lower()) if p.strip()]
     for part in parts:
-        aliases = PROPERTY_TYPE_ALIASES.get(part, {part})
-        if part in row_t or any(re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', row_t) for a in aliases):
+        aliases = PROPERTY_TYPE_ALIASES.get(part, {part}) | {part}
+        if any(re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', row_t) for a in aliases):
             return True
     return False
+
+
+def _match_purpose(requested_purpose: str, row_purpose: str) -> bool:
+    if not requested_purpose:
+        return True
+    req = requested_purpose.lower().strip()
+    rp = (row_purpose or "").lower().strip()
+    if not rp:
+        return False
+    if req == "buy":
+        return bool(re.search(r'\b(buy|sale)\b', rp))
+    return bool(re.search(rf'\b{re.escape(req)}\b', rp)) or (req in rp)
+
+
+def _demand_int(raw) -> int | None:
+    """Parse Demand_PKR across integers, floats, formatted strings, and Crore/Lakh text."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = int(raw)
+        return val if val > 0 else None
+    s = str(raw).strip()
+    if not s or s.lower() in ("n/a", "-", "nan", "none", "null"):
+        return None
+    cleaned = re.sub(r'(?i)\b(?:rs\.?|pkr)\b', '', s).replace(",", "").strip()
+    if re.fullmatch(r'\d+(?:\.\d+)?', cleaned):
+        val = int(float(cleaned))
+        return val if val > 0 else None
+    amt = parse_south_asian_budget(s)
+    return int(amt) if (amt and amt > 0) else None
+
+
+def _parse_size_parts(sz: str):
+    if not sz:
+        return None
+    low = str(sz).lower().strip()
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(gaz|guz|sq\s*\.?\s*yd|sqyd|sq\s*\.?\s*ft|sqft|marla|kanal|acre)?', low)
+    if not m or not m.group(1):
+        return None
+    num = float(m.group(1))
+    u = (m.group(2) or "").replace(" ", "").replace(".", "")
+    if u in {"gaz", "guz", "sqyd"}:
+        unit = "yd"
+    elif u in {"sqft"}:
+        unit = "ft"
+    else:
+        unit = u
+    return (num, unit)
+
+
+def _match_size(req_size: str, row_size: str) -> bool:
+    if not req_size:
+        return True
+    req_p = _parse_size_parts(req_size)
+    row_p = _parse_size_parts(row_size)
+    if not req_p:
+        return True
+    if not row_p:
+        return False
+    if req_p[1] and row_p[1] and req_p[1] != row_p[1]:
+        return False
+    return abs(req_p[0] - row_p[0]) <= max(5.0, req_p[0] * 0.1)
 
 
 def _parse_bhk_filter(bhk_val):
@@ -590,13 +734,56 @@ def _match_bhk(bhk_filter, row_bhk) -> bool:
     return False
 
 
+def _extract_sub_location_numbers(text: str, allow_bare: bool = False) -> list:
+    """Extract numeric Block/Phase/Sector numbers (e.g. 'Block 13-D' -> [13], 'Phase 5' -> [5])."""
+    if not text:
+        return []
+    low = str(text).lower().strip()
+    nums = [int(m) for m in re.findall(r'\b(?:block|phase|sector|precinct|sec|blk|ph|no\.?)\s*[-a-z]*?(\d+)', low)]
+    if not nums and allow_bare:
+        nums = [int(m) for m in re.findall(r'\b(\d+)\b', low)]
+    return nums
+
+
+def _row_block_distance(row_society: str, row_phase: str, target_nums: list) -> float:
+    """Return min numeric distance abs(row_num - target_num) for closest-block sorting."""
+    if not target_nums:
+        return 0.0
+    row_nums = _extract_sub_location_numbers(row_phase, allow_bare=True)
+    if not row_nums:
+        row_nums = _extract_sub_location_numbers(row_society, allow_bare=False)
+    if not row_nums:
+        return 9999.0
+    return float(min(abs(rn - tn) for rn in row_nums for tn in target_nums))
+
+
 # =========================================================================================
 # GOOGLE SHEETS CRM
 # =========================================================================================
+_CRM_LOCK = threading.Lock()
+_CRM_CACHE = {}
+
+
+def get_crm(sheet_id: str) -> "GoogleSheetCRM":
+    """Return module-level cached GoogleSheetCRM instance to avoid redundant auth calls."""
+    key = str(sheet_id or "").strip()
+    with _CRM_LOCK:
+        cached = _CRM_CACHE.get(key)
+        if cached is not None and getattr(cached, "client", None) is not None:
+            return cached
+        crm = GoogleSheetCRM(key)
+        if getattr(crm, "client", None) is not None and getattr(crm, "doc", None) is not None:
+            _CRM_CACHE[key] = crm
+        return crm
+
+
 class GoogleSheetCRM:
     def __init__(self, sheet_id: str):
         self.sheet_id = sheet_id
         self.client = None
+        self.doc = None
+        self._records_cache = None
+        self._records_cache_ts = 0.0
         try:
             creds_env = os.getenv("GOOGLE_CREDENTIALS")
             if creds_env:
@@ -646,13 +833,18 @@ class GoogleSheetCRM:
             if not headers:
                 sheet.append_row(expected_headers)
                 headers = expected_headers
+            elif len(headers) < len(expected_headers):
+                # Fill missing headers (e.g., Col 5..9: Lead_Status..Details) so get_all_records reads Lead_Status accurately
+                for col_idx in range(len(headers) + 1, len(expected_headers) + 1):
+                    sheet.update_cell(1, col_idx, expected_headers[col_idx - 1])
+                headers = expected_headers
 
             clean_phone = str(phone).strip()
-            records = []
             try:
                 records = sheet.get_all_records()
             except Exception as rec_err:
-                logger.warning(f"Failed to get_all_records in Leads: {rec_err}")
+                logger.error(f"Failed to get_all_records in Leads — aborting upsert to prevent duplicate/corrupt rows: {rec_err}")
+                return False
 
             found_row = None
             existing_record = None
@@ -662,8 +854,12 @@ class GoogleSheetCRM:
                     r.get("Phone Number") or r.get("Phone number") or r.get("phone number") or
                     r.get("Phone") or r.get("phone") or r.get("WhatsApp") or ""
                 ).strip()
-                if (stored_phone == clean_phone or 
-                    (len(clean_phone) >= 10 and (stored_phone.endswith(clean_phone[-10:]) or clean_phone.endswith(stored_phone[-10:])))):
+                if not stored_phone:
+                    continue
+                if stored_phone == clean_phone or (
+                    len(clean_phone) >= 10 and len(stored_phone) >= 10
+                    and (stored_phone.endswith(clean_phone[-10:]) or clean_phone.endswith(stored_phone[-10:]))
+                ):
                     found_row = i
                     existing_record = r
                     break
@@ -749,8 +945,12 @@ class GoogleSheetCRM:
                     r.get("Phone Number") or r.get("Phone number") or r.get("phone number") or
                     r.get("Phone") or r.get("phone") or r.get("WhatsApp") or ""
                 ).strip()
-                if (stored_phone == clean_phone or 
-                    (len(clean_phone) >= 10 and (stored_phone.endswith(clean_phone[-10:]) or clean_phone.endswith(stored_phone[-10:])))):
+                if not stored_phone:
+                    continue
+                if stored_phone == clean_phone or (
+                    len(clean_phone) >= 10 and len(stored_phone) >= 10
+                    and (stored_phone.endswith(clean_phone[-10:]) or clean_phone.endswith(stored_phone[-10:]))
+                ):
                     sheet.update_cell(i, 1, new_name.title())  # Column 1 = Name
                     logger.info(f"✅ Lead name updated: {phone} → '{new_name.title()}'")
                     return True
@@ -803,7 +1003,17 @@ class GoogleSheetCRM:
                 return True
             except Exception:
                 sheet = self.doc.worksheet("Leads")
-                sheet.append_row([f"[URGENT] {name or 'Customer'}", phone, f"ID: {prop_id or 'N/A'} | Reason: {reason}", timestamp])
+                sheet.append_row([
+                    f"[URGENT] {name or 'Customer'}",
+                    str(phone).strip(),
+                    prop_id or "None",
+                    timestamp,
+                    "Hot (Visit/Urgent)",
+                    "N/A",
+                    "N/A",
+                    "N/A",
+                    f"Urgent Reason: {reason} | {details}".strip(" |")
+                ])
                 logger.info(f"✅ Appended to 'Leads' worksheet with [URGENT] tag for {phone}")
                 return True
         except Exception as e:
@@ -824,303 +1034,311 @@ class GoogleSheetCRM:
         except:
             return False, "System error"
 
-    def search_properties(self, location, property_type, purpose, bhk=None, budget=None, limit=2, exclude_ids=None, exclude_signatures=None, budget_is_range=False):
-        if not self.client:
-            return []
+    def _get_records(self):
+        """Fetch and cache worksheet records with a 45s TTL; propagate Sheets API errors."""
+        now = time.time()
+        if getattr(self, "_records_cache", None) is not None and (
+            getattr(self, "_records_cache_ts", 0.0) == 0.0 or (now - self._records_cache_ts) < 45.0
+        ):
+            return self._records_cache
+        if not getattr(self, "client", None):
+            raise RuntimeError("GoogleSheetCRM client not initialized")
+        try:
+            sheet = self.doc.worksheet(self.sheet_id)
+        except Exception:
+            sheet = self.doc.sheet1
+        records = sheet.get_all_records()
+        self._records_cache = records
+        self._records_cache_ts = now
+        return records
+
+    def _format_property_row(self, r: dict, format_price: bool = False) -> dict:
+        """Normalize a Google Sheet property row into standard bot dictionary format."""
+        prop_id = str(r.get("Property_ID") or r.get("Property_ID ") or r.get("Property ID") or r.get("ID") or "").strip()
+        bhk_str = f"{r.get('BHK')} BHK " if r.get('BHK') else ""
+        size_str = f"{r.get('Size')} " if r.get('Size') else ""
+        prop_type_str = str(r.get('Property_Type', 'Property')).title()
+
+        society_str = str(r.get('Society_Area', '')).strip()
+        city_str = str(r.get('City', '')).strip()
+        phase = str(r.get('Phase_Block', '')).strip()
+        title = f"{bhk_str}{size_str}{prop_type_str} in {r.get('Society_Area', '')}"
+        if phase and phase != '-':
+            loc = f"{phase}, {r.get('Society_Area', '')}, {r.get('City', '')}"
+        else:
+            loc = f"{r.get('Society_Area', '')}, {r.get('City', '')}"
+
+        raw_price = r.get('Demand_PKR', 'N/A')
+        price = format_price_pk(raw_price) if format_price else f"{raw_price}"
+
+        poss = str(r.get('Possession', '-')).strip()
+        poss_text = "🔥 Brand New, Ready" if poss.lower() == "ready" else f"💎 Premium, {poss}"
+        desc = f"Condition: {poss_text}"
+
+        images = []
+        for i in range(1, 10):
+            col = "Main_Image" if i == 1 else f"Image_{i}"
+            img = str(r.get(col, "")).strip()
+            if img:
+                images.append(img)
+
+        return {
+            "Title": title,
+            "Location": loc,
+            "Price": price,
+            "Description": desc,
+            "ID": prop_id if prop_id else "N/A",
+            "Images": images,
+            "Raw_BHK": str(r.get("BHK", "")),
+            "Raw_Budget": r.get("Demand_PKR", 0),
+            "Full_Description": str(r.get("Description", "")),
+            "Amenities": str(r.get("Amenities", "")),
+            "Phase_Block": phase if (phase and phase != '-') else "",
+            "Society_Area": society_str,
+            "City": city_str,
+            "Property_Type": prop_type_str,
+            "_sig": f"{title.strip().lower()}|{loc.strip().lower()}"
+        }
+
+    def search_properties(self, location, property_type, purpose, bhk=None, budget=None, limit=2, exclude_ids=None, exclude_signatures=None, budget_is_range=False, sort_near_sub_tokens=None, budget_min=None, size=None):
         exclude_ids = [str(x).strip() for x in (exclude_ids or []) if str(x).strip() and str(x).strip() != "N/A"]
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
         parent_area, sub_tokens = _parse_location_query(location) if location else ("", [])
         effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
+        near_target_nums = _extract_sub_location_numbers(" ".join(sort_near_sub_tokens), allow_bare=True) if sort_near_sub_tokens else []
         try:
-            # The worksheet is the same as the sheet name
-            try:
-                sheet = self.doc.worksheet(self.sheet_id)
-            except:
-                sheet = self.doc.sheet1
-                
-            records = sheet.get_all_records()
-            results = []
-            for r in records:
+            records = self._get_records()
+            candidates = []
+            for idx, r in enumerate(records):
                 prop_id = str(r.get("Property_ID") or r.get("Property_ID ") or r.get("Property ID") or r.get("ID") or "").strip()
                 if prop_id and prop_id in exclude_ids:
                     continue
-                
+
                 r_city = str(r.get("City", "")).lower()
                 r_society = str(r.get("Society_Area", "")).lower()
                 r_phase = str(r.get("Phase_Block", "")).lower()
                 r_type = str(r.get("Property_Type", "")).lower()
                 r_purpose = str(r.get("Listing_Type", "")).lower()
-                
-                # Flexible multi-value matching
+
                 if location and not _match_location_row(parent_area, sub_tokens, r_society, r_phase, r_city):
                     continue
                 if property_type and not _match_property_type(property_type, r_type):
                     continue
-                if purpose and purpose.lower() not in r_purpose:
+                if purpose and not _match_purpose(purpose, r_purpose):
                     continue
                 if bhk and not _match_bhk(bhk, r.get("BHK", "")):
                     continue
-                
-                if effective_budget:
-                    prop_demand = r.get("Demand_PKR", 0)
-                    try:
-                        prop_demand = int(str(prop_demand).replace(",", ""))
-                        if prop_demand > effective_budget:
-                            continue
-                    except:
-                        pass
-                
-                # Format for WhatsApp
-                bhk_str = f"{r.get('BHK')} BHK " if r.get('BHK') else ""
-                size_str = f"{r.get('Size')} " if r.get('Size') else ""
-                prop_type_str = str(r.get('Property_Type', 'Property')).title()
-                
-                title = f"{bhk_str}{size_str}{prop_type_str} in {r.get('Society_Area', '')}"
-                phase = str(r.get('Phase_Block', '')).strip()
-                if phase and phase != '-':
-                    loc = f"{phase}, {r.get('Society_Area', '')}, {r.get('City', '')}"
-                else:
-                    loc = f"{r.get('Society_Area', '')}, {r.get('City', '')}"
+                if size and (not bhk or str(property_type or "").lower() in ["plot", "warehouse", "zameen"]):
+                    if not _match_size(size, r.get("Size", "")):
+                        continue
 
-                prop_sig = f"{title.strip().lower()}|{loc.strip().lower()}"
-                if prop_sig in exclude_signatures:
+                if effective_budget or budget_min:
+                    prop_demand = _demand_int(r.get("Demand_PKR"))
+                    if prop_demand is None:
+                        continue
+                    if effective_budget and prop_demand > effective_budget:
+                        continue
+                    if budget_min and prop_demand < budget_min:
+                        continue
+
+                formatted_p = self._format_property_row(r, format_price=False)
+                sig_val = formatted_p.pop("_sig", "")
+                if (not prop_id or prop_id == "N/A") and sig_val in exclude_signatures:
                     continue
 
-                price = f"{r.get('Demand_PKR', 'N/A')}"
-                
-                poss = str(r.get('Possession', '-')).strip()
-                poss_text = "🔥 Brand New, Ready" if poss.lower() == "ready" else f"💎 Premium, {poss}"
-                desc = f"Condition: {poss_text}"
-                
-                images = []
-                for i in range(1, 10):
-                    col = "Main_Image" if i == 1 else f"Image_{i}"
-                    img = str(r.get(col, "")).strip()
-                    if img: images.append(img)
-                
-                formatted_p = {
-                    "Title": title,
-                    "Location": loc,
-                    "Price": price,
-                    "Description": desc,
-                    "ID": prop_id if prop_id else "N/A",
-                    "Images": images,
-                    "Raw_BHK": str(r.get("BHK", "")),
-                    "Raw_Budget": r.get("Demand_PKR", 0),
-                    "Full_Description": str(r.get("Description", "")),
-                    "Amenities": str(r.get("Amenities", ""))
-                }
-                results.append(formatted_p)
-                if len(results) >= limit: break
-                
-            return results
+                dist = _row_block_distance(r_society, r_phase, near_target_nums) if near_target_nums else 0.0
+                candidates.append((dist, idx, formatted_p))
+                if not near_target_nums and len(candidates) >= limit:
+                    break
+
+            if near_target_nums:
+                candidates.sort(key=lambda item: (item[0], item[1]))
+            return [item[2] for item in candidates[:limit]]
         except Exception as e:
             logger.error(f"search_properties error: {e}", exc_info=True)
-            return []
+            raise
 
-    def search_similar_properties(self, location, property_type, purpose, exclude_ids=None, budget=None, bhk=None, size=None, exclude_signatures=None, budget_is_range=False):
-        if not self.client: return None
+    def search_similar_properties(self, location, property_type, purpose, exclude_ids=None, budget=None, bhk=None, size=None, exclude_signatures=None, budget_is_range=False, budget_min=None):
         exclude_ids = [str(x).strip() for x in (exclude_ids or []) if str(x).strip() and str(x).strip() != "N/A"]
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
-        parent_area, _ = _parse_location_query(location) if location else ("", [])
+        parent_area, sub_tokens = _parse_location_query(location) if location else ("", [])
+        target_nums = _extract_sub_location_numbers(" ".join(sub_tokens), allow_bare=True) if sub_tokens else _extract_sub_location_numbers(location, allow_bare=False)
         bhk_range = _parse_bhk_filter(bhk)
         effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
-        try:
-            try:
-                sheet = self.doc.worksheet(self.sheet_id)
-            except:
-                sheet = self.doc.sheet1
-                
-            records = sheet.get_all_records()
-            best_match = None
-            highest_score = -1
-            best_diag = {}
+        # Relax +25% ceiling over original stated budget (avoid compounding on +15% range buffer)
+        budget_cap_25 = int(budget * 1.25) if budget else None
 
-            for r in records:
+        RESIDENTIAL_TYPES = {"house", "bungalow", "bangla", "ghar", "villa", "portion", "flat", "apartment", "penthouse", "duplex"}
+        user_is_residential = any(rt in str(property_type or "").lower() for rt in RESIDENTIAL_TYPES)
+
+        try:
+            records = self._get_records()
+            best_rank = None
+            best_payload = None
+
+            for idx, r in enumerate(records):
                 prop_id = str(r.get("Property_ID") or r.get("Property_ID ") or r.get("Property ID") or r.get("ID") or "").strip()
-                if prop_id and prop_id in exclude_ids: continue
-                
+                if prop_id and prop_id in exclude_ids:
+                    continue
+
                 r_city = str(r.get("City", "")).lower()
                 r_society = str(r.get("Society_Area", "")).lower()
                 r_phase = str(r.get("Phase_Block", "")).lower()
                 r_type = str(r.get("Property_Type", "")).lower()
                 r_purpose = str(r.get("Listing_Type", "")).lower()
-                
-                # STRICT: Purpose MUST match (Buy vs Rent)
-                if purpose and purpose.lower() not in r_purpose: continue
 
-                # Flexible multi-value property type matching
-                if property_type and not _match_property_type(property_type, r_type): continue
-                
-                bhk_str = f"{r.get('BHK')} BHK " if r.get('BHK') else ""
-                size_str = f"{r.get('Size')} " if r.get('Size') else ""
-                prop_type_str = str(r.get('Property_Type', 'Property')).title()
-                cand_title = f"{bhk_str}{size_str}{prop_type_str} in {r.get('Society_Area', '')}"
-                phase = str(r.get('Phase_Block', '')).strip()
-                if phase and phase != '-':
-                    cand_loc = f"{phase}, {r.get('Society_Area', '')}, {r.get('City', '')}"
-                else:
-                    cand_loc = f"{r.get('Society_Area', '')}, {r.get('City', '')}"
-                
-                prop_sig = f"{cand_title.strip().lower()}|{cand_loc.strip().lower()}"
-                if prop_sig in exclude_signatures: continue
-                
-                # ── Location Compatibility Check ──
-                direct_match = False
-                cluster_match = False
+                # STRICT: Purpose MUST match (Buy vs Sale vs Rent)
+                if purpose and not _match_purpose(purpose, r_purpose):
+                    continue
+
+                # ── Stage 1 / Location Check (Sub-location -> Parent Area -> Scheme -> Cluster) ──
+                parent_loc_ok = True
+                exact_loc_ok = True
+                scheme_loc_ok = False
+                cluster_loc_ok = False
                 if location:
                     loc_lower = (parent_area or location).lower().strip()
                     r_comb_loc = f"{r_society} {r_phase} {r_city}".lower()
-                    parent_aliases = _expand_area_aliases(loc_lower)
-                    direct_match = any(
-                        re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', r_comb_loc)
-                        for a in parent_aliases
-                    )
-                    user_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in loc_lower for a in areas)]
-                    prop_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in r_comb_loc for a in areas)]
-                    cluster_match = bool(set(user_clusters) & set(prop_clusters))
-                    
-                    if not direct_match and not cluster_match:
-                        # Alien location candidate — skip entirely!
+                    parent_loc_ok = _match_location_row(parent_area, [], r_society, r_phase, r_city) if parent_area else False
+                    exact_loc_ok = _match_location_row(parent_area, sub_tokens, r_society, r_phase, r_city) if sub_tokens else parent_loc_ok
+                    if not parent_loc_ok:
+                        parent_scheme = _SUB_SOCIETY_TO_PARENT.get(loc_lower)
+                        if parent_scheme:
+                            scheme_loc_ok = _match_location_row(parent_scheme.lower(), [], r_society, r_phase, r_city)
+                        user_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in loc_lower for a in areas)]
+                        prop_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in r_comb_loc for a in areas)]
+                        cluster_loc_ok = bool(set(user_clusters) & set(prop_clusters))
+                        if not scheme_loc_ok and not cluster_loc_ok:
+                            continue
+
+                # ── Stage 2 / Property Type Check (allows compatible residential fallback with penalty) ──
+                type_ok = _match_property_type(property_type, r_type) if property_type else True
+                same_cat_type = (not user_is_residential) or any(rt in r_type for rt in RESIDENTIAL_TYPES)
+                if not type_ok and user_is_residential and bhk_range and not same_cat_type:
+                    continue
+
+                # ── Stage 3 / Budget Range +25% Check ──
+                prop_demand = _demand_int(r.get("Demand_PKR"))
+                if (effective_budget or budget_min) and prop_demand is None:
+                    continue
+
+                budget_ok = True
+                budget_over_ratio = 0.0
+                if prop_demand is not None:
+                    if budget_cap_25 and prop_demand > budget_cap_25:
                         continue
+                    if effective_budget and prop_demand > effective_budget:
+                        budget_ok = False
+                        budget_over_ratio = (prop_demand - effective_budget) / max(1, effective_budget)
+                    elif budget_min and prop_demand < budget_min:
+                        if prop_demand < int(budget_min * 0.75):
+                            continue
+                        budget_ok = False
+                        budget_over_ratio = (budget_min - prop_demand) / max(1, budget_min)
 
-                # ── Budget Compatibility Check ──
-                prop_demand = 0
-                raw_demand = r.get("Demand_PKR", 0)
-                try:
-                    prop_demand = int(str(raw_demand).replace(",", ""))
-                except:
-                    prop_demand = 0
-
-                budget_diff = False
-                budget_penalty = 0
-                if effective_budget and prop_demand > 0:
-                    # HARD CAP: Never recommend property > 130% of effective budget
-                    if prop_demand > effective_budget * 1.3:
-                        continue
-                    if prop_demand > effective_budget:
-                        budget_diff = True
-                        ratio = (prop_demand - effective_budget) / effective_budget
-                        budget_penalty = int(ratio * 60)
-
-                # ── BHK Compatibility Check ──
-                bhk_diff = False
+                # ── Stage 4 / Bedrooms ±1 Check (blank BHK gets lower score instead of hard skip) ──
+                bhk_ok = True
+                bhk_missing_penalty = 0
                 prop_bhk_val = None
                 raw_bhk = str(r.get("BHK", "")).strip()
                 if raw_bhk:
                     m_bhk = re.search(r'\d+', raw_bhk)
                     if m_bhk:
                         prop_bhk_val = int(m_bhk.group(0))
-                
-                if bhk_range and prop_bhk_val is not None:
-                    if not (bhk_range[0] <= prop_bhk_val <= bhk_range[1]):
-                        bhk_diff = True
+
+                if bhk_range:
+                    if prop_bhk_val is None:
+                        bhk_ok = False
+                        bhk_missing_penalty = 1
+                    elif not (bhk_range[0] <= prop_bhk_val <= bhk_range[1]):
                         bhk_diff_abs = min(abs(prop_bhk_val - bhk_range[0]), abs(prop_bhk_val - bhk_range[1]))
                         if bhk_diff_abs > 1:
                             continue
+                        bhk_ok = False
 
-                loc_diff = not direct_match
+                formatted_p = self._format_property_row(r, format_price=True)
+                sig_val = formatted_p.pop("_sig", "")
+                if (not prop_id or prop_id == "N/A") and sig_val in exclude_signatures:
+                    continue
 
-                diff_count = int(loc_diff) + int(budget_diff) + int(bhk_diff)
-                
-                # Base score starting at 100
-                score = 100
-                
-                # Location points
-                if direct_match:
-                    score += 40
-                elif cluster_match:
-                    score += 25
-                
-                # Budget points
-                if not budget_diff:
-                    score += 35
+                sub_missed = bool(sub_tokens and parent_loc_ok and not exact_loc_ok)
+                area_missed = bool(location and not parent_loc_ok)
+                type_missed = bool(property_type and not type_ok)
+                budget_missed = not budget_ok
+                bhk_missed = not bhk_ok
+
+                failed_constraints = []
+                if area_missed:
+                    failed_constraints.append("location")
+                elif sub_missed:
+                    failed_constraints.append("sub_location")
+                if type_missed:
+                    failed_constraints.append("property_type")
+                if budget_missed:
+                    failed_constraints.append("budget")
+                if bhk_missed:
+                    failed_constraints.append("bhk")
+
+                if not failed_constraints:
+                    continue
+
+                block_dist = _row_block_distance(r_society, r_phase, target_nums) if parent_loc_ok else 9999.0
+                other_misses = int(type_missed) + int(budget_missed) + int(bhk_missed)
+
+                if not area_missed and sub_missed and other_misses == 0:
+                    rank_key = (1, 0, block_dist, budget_over_ratio, idx)
+                elif not area_missed and not sub_missed and type_missed and other_misses == 1:
+                    rank_key = (2, 0 if same_cat_type else 1, block_dist, budget_over_ratio, idx)
+                elif not area_missed and not sub_missed and budget_missed and other_misses == 1:
+                    rank_key = (3, 0, block_dist, budget_over_ratio, idx)
+                elif not area_missed and not sub_missed and bhk_missed and other_misses == 1:
+                    rank_key = (4, bhk_missing_penalty, block_dist, budget_over_ratio, idx)
+                elif not area_missed and sub_missed and other_misses == 1:
+                    sub_order = 0 if type_missed else (1 if budget_missed else 2)
+                    rank_key = (5, 0 if same_cat_type else 1, sub_order, bhk_missing_penalty, block_dist, budget_over_ratio, idx)
+                elif area_missed and other_misses == 0:
+                    rank_key = (6, 0 if scheme_loc_ok else 1, block_dist, budget_over_ratio, idx)
+                elif not area_missed:
+                    rank_key = (7, len(failed_constraints), 0 if same_cat_type else 1, bhk_missing_penalty, block_dist, budget_over_ratio, idx)
                 else:
-                    score += max(0, 20 - budget_penalty)
-                
-                # BHK points
-                if not bhk_diff:
-                    score += 25
-                else:
-                    score += 10
-                
-                # Bonus for fewer differences (1 diff is preferred over 2)
-                if diff_count == 1:
-                    score += 40
-                elif diff_count == 2:
-                    score += 10
+                    rank_key = (8, 0 if scheme_loc_ok else 1, len(failed_constraints), 0 if same_cat_type else 1, bhk_missing_penalty, budget_over_ratio, idx)
 
-                if score > highest_score and score > 50:
-                    highest_score = score
-                    best_match = r
-                    
-                    reason = "mixed"
-                    if loc_diff and not budget_diff and not bhk_diff:
-                        reason = "nearby_location"
-                    elif budget_diff and not loc_diff and not bhk_diff:
-                        reason = "budget_higher"
-                    elif bhk_diff and not loc_diff and not budget_diff:
-                        reason = "bhk_diff"
-                    elif loc_diff and budget_diff and not bhk_diff:
-                        reason = "location_and_budget"
-                    elif loc_diff and bhk_diff and not budget_diff:
-                        reason = "location_and_bhk"
-                    elif budget_diff and bhk_diff and not loc_diff:
-                        reason = "budget_and_bhk"
-                    
-                    best_diag = {
+                if best_rank is None or rank_key < best_rank:
+                    best_rank = rank_key
+                    if len(failed_constraints) == 1:
+                        single_map = {
+                            "sub_location": "sub_location",
+                            "location": "nearby_location",
+                            "property_type": "type_diff",
+                            "budget": "budget_higher",
+                            "bhk": "bhk_diff"
+                        }
+                        reason = single_map.get(failed_constraints[0], "mixed")
+                    else:
+                        reason = "mixed"
+
+                    formatted_p["diagnostics"] = {
                         "reason": reason,
+                        "failed_constraints": failed_constraints,
                         "user_loc": location,
-                        "prop_loc": str(r.get("Society_Area", "")).strip(),
+                        "prop_loc": formatted_p["Society_Area"],
+                        "prop_phase": formatted_p["Phase_Block"],
+                        "prop_full_loc": formatted_p["Location"],
+                        "user_type": property_type,
+                        "prop_type": formatted_p["Property_Type"],
                         "user_budget": budget,
-                        "prop_demand": prop_demand,
+                        "prop_demand": prop_demand or 0,
                         "user_bhk": bhk,
                         "prop_bhk": prop_bhk_val,
-                        "diff_count": diff_count
+                        "block_dist": block_dist,
+                        "diff_count": len(failed_constraints)
                     }
+                    best_payload = formatted_p
 
-            if not best_match: return None
-            
-            r = best_match
-            bhk_str = f"{r.get('BHK')} BHK " if r.get('BHK') else ""
-            size_str = f"{r.get('Size')} " if r.get('Size') else ""
-            prop_type_str = str(r.get('Property_Type', 'Property')).title()
-            
-            title = f"{bhk_str}{size_str}{prop_type_str} in {r.get('Society_Area', '')}"
-            phase = str(r.get('Phase_Block', '')).strip()
-            if phase and phase != '-':
-                loc = f"{phase}, {r.get('Society_Area', '')}, {r.get('City', '')}"
-            else:
-                loc = f"{r.get('Society_Area', '')}, {r.get('City', '')}"
-            price = format_price_pk(r.get('Demand_PKR', 'N/A'))
-            
-            poss = str(r.get('Possession', '-')).strip()
-            poss_text = "🔥 Brand New, Ready" if poss.lower() == "ready" else f"💎 Premium, {poss}"
-            desc = f"Condition: {poss_text}"
-            
-            images = []
-            for i in range(1, 10):
-                col = "Main_Image" if i == 1 else f"Image_{i}"
-                img = str(r.get(col, "")).strip()
-                if img: images.append(img)
-            
-            real_id = str(r.get("Property_ID") or r.get("Property_ID ") or r.get("Property ID") or r.get("ID") or "").strip()
-            return {
-                "Title": title,
-                "Location": loc,
-                "Price": price,
-                "Description": desc,
-                "ID": real_id if real_id else "N/A",
-                "Images": images,
-                "Raw_BHK": str(r.get("BHK", "")),
-                "Raw_Budget": r.get("Demand_PKR", 0),
-                "Full_Description": str(r.get("Description", "")),
-                "Amenities": str(r.get("Amenities", "")),
-                "diagnostics": best_diag
-            }
+            return best_payload
         except Exception as e:
             logger.error(f"search_similar_properties error: {e}", exc_info=True)
-            return None
+            raise
 
 def format_price_pk(val, is_urdu=False):
     if not val:
@@ -1166,7 +1384,12 @@ def format_search_confirmation(session, is_urdu=False):
     is_sell = session.get("purpose") == "sell"
     b_val = session.get("budget")
     b_min = session.get("budget_min")
-    if session.get("budget_is_range") and b_min and b_val and b_min != b_val:
+    try:
+        b_val_num = float(str(b_val).replace(",", "")) if b_val else 0
+        b_min_num = float(str(b_min).replace(",", "")) if b_min else 0
+    except Exception:
+        b_val_num, b_min_num = 0, 0
+    if session.get("budget_is_range") and b_min_num > 0 and b_val_num > 0 and b_min_num < b_val_num:
         budget = f"{format_price_pk(b_min, is_urdu=False)} - {format_price_pk(b_val, is_urdu=False)}"
     else:
         budget = format_price_pk(b_val, is_urdu=False) if b_val else "-"
@@ -1334,85 +1557,114 @@ def format_returning_user_greeting(session: dict, greeting_text: str = ""):
     return body, buttons
 
 def save_seller_lead(session, tenant_config, phone):
-    crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
-    ptype = session.get("property_type", "").title()
-    loc = session.get("location", "").title()
-    size = session.get("size", "-")
-    bhk = str(session.get("bhk", "-"))
-    demand = str(session.get("budget", "-"))
-    name = session.get("user_name", "")
-    crm.append_seller_lead(phone, name, ptype, loc, size, bhk, demand)
+    crm = get_crm(tenant_config.get("property_sheet_name", ""))
+    ptype = (session.get("property_type") or "").title()
+    loc = (session.get("location") or "").title()
+    size = session.get("size") or "-"
+    bhk = str(session.get("bhk") or "-")
+    b_val = session.get("budget")
+    demand = f"Rs {format_price_pk(b_val)}" if b_val else "-"
+    name = session.get("user_name") or ""
+    return crm.append_seller_lead(phone, name, ptype, loc, size, bhk, demand)
 
 def execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist, is_recommendation=False, user_msg=""):
     if not is_recommendation:
         send_whatsapp_text(tenant_id, from_number, "Property search start kar di gayi hai... 🔍", wa_token)
     
-    crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+    crm = get_crm(tenant_config.get("property_sheet_name", ""))
     sent_props = session.get("sent_properties", [])
     exclude_ids = [str(p.get("ID", "")).strip() for p in sent_props if p.get("ID") and str(p.get("ID", "")).strip() != "N/A"]
     exclude_signatures = [f"{str(p.get('Title', '')).strip().lower()}|{str(p.get('Location', '')).strip().lower()}" for p in sent_props]
     is_budget_range = bool(session.get("budget_is_range"))
+    budget_min = session.get("budget_min") if is_budget_range else None
+    req_size = session.get("size")
     
     properties = []
     broad_fallback_note = None
-    if not is_recommendation:
-        properties = crm.search_properties(
-            location=session.get("location"),
-            property_type=session.get("property_type"),
-            purpose=session.get("purpose"),
-            bhk=session.get("bhk"),
-            budget=session.get("budget"),
-            limit=10,
-            exclude_ids=exclude_ids,
-            exclude_signatures=exclude_signatures,
-            budget_is_range=is_budget_range
-        )
-        # Smart Broad Fallback: if exact sub-location (e.g. Block 2/3) has 0 listings,
-        # automatically search the parent area (e.g. poora Gulshan-e-Iqbal / Scheme 33) before giving up!
-        if not properties and session.get("location"):
-            orig_loc = str(session.get("location"))
-            parent_area, sub_tokens = _parse_location_query(orig_loc)
-            if sub_tokens and parent_area:
-                parent_props = crm.search_properties(
-                    location=parent_area,
-                    property_type=session.get("property_type"),
-                    purpose=session.get("purpose"),
-                    bhk=session.get("bhk"),
-                    budget=session.get("budget"),
-                    limit=10,
-                    exclude_ids=exclude_ids,
-                    exclude_signatures=exclude_signatures,
-                    budget_is_range=is_budget_range
-                )
-                if parent_props:
-                    properties = parent_props
-                    broad_fallback_note = (
-                        f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
-                        f"lekin poore *{parent_area.title()}* mein aapki requirements ke mutabiq yeh options available hain 👇"
-                    )
-            if not properties:
-                parent_scheme = _SUB_SOCIETY_TO_PARENT.get((parent_area or orig_loc).lower().strip())
-                if parent_scheme:
-                    scheme_props = crm.search_properties(
-                        location=parent_scheme,
+    try:
+        if not is_recommendation:
+            properties = crm.search_properties(
+                location=session.get("location"),
+                property_type=session.get("property_type"),
+                purpose=session.get("purpose"),
+                bhk=session.get("bhk"),
+                budget=session.get("budget"),
+                limit=10,
+                exclude_ids=exclude_ids,
+                exclude_signatures=exclude_signatures,
+                budget_is_range=is_budget_range,
+                budget_min=budget_min,
+                size=req_size
+            )
+            # Smart Broad Fallback: if exact sub-location (e.g. Block 2/3) has 0 listings,
+            # automatically search the parent area (limit=50) sorted by closest numeric block distance first!
+            if not properties and session.get("location"):
+                orig_loc = str(session.get("location"))
+                parent_area, sub_tokens = _parse_location_query(orig_loc)
+                if sub_tokens and parent_area:
+                    parent_props = crm.search_properties(
+                        location=parent_area,
                         property_type=session.get("property_type"),
                         purpose=session.get("purpose"),
                         bhk=session.get("bhk"),
                         budget=session.get("budget"),
-                        limit=10,
+                        limit=50,
                         exclude_ids=exclude_ids,
                         exclude_signatures=exclude_signatures,
-                        budget_is_range=is_budget_range
+                        budget_is_range=is_budget_range,
+                        sort_near_sub_tokens=sub_tokens,
+                        budget_min=budget_min,
+                        size=req_size
                     )
-                    if scheme_props:
-                        properties = scheme_props
-                        broad_fallback_note = (
-                            f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
-                            f"lekin poore *{parent_scheme}* area mein aapki requirements ke mutabiq yeh options available hain 👇"
+                    if parent_props:
+                        properties = parent_props
+                        p0 = parent_props[0]
+                        closest_phase = p0.get("Phase_Block", "")
+                        closest_society = p0.get("Society_Area") or parent_area.title()
+                        if closest_phase:
+                            broad_fallback_note = (
+                                f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
+                                f"lekin *{closest_society}* ke qareeb tareen *{closest_phase}* mein aapki requirements ke mutabiq yeh options available hain 👇"
+                            )
+                        else:
+                            broad_fallback_note = (
+                                f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
+                                f"lekin poore *{closest_society}* mein aapki requirements ke mutabiq yeh options available hain 👇"
+                            )
+                if not properties:
+                    parent_scheme = _SUB_SOCIETY_TO_PARENT.get((parent_area or orig_loc).lower().strip())
+                    if parent_scheme:
+                        scheme_props = crm.search_properties(
+                            location=parent_scheme,
+                            property_type=session.get("property_type"),
+                            purpose=session.get("purpose"),
+                            bhk=session.get("bhk"),
+                            budget=session.get("budget"),
+                            limit=50,
+                            exclude_ids=exclude_ids,
+                            exclude_signatures=exclude_signatures,
+                            budget_is_range=is_budget_range,
+                            sort_near_sub_tokens=sub_tokens or None,
+                            budget_min=budget_min,
+                            size=req_size
                         )
-    elif session.get("recommended_property"):
-        properties = [session["recommended_property"]]
-        session["recommended_property"] = None
+                        if scheme_props:
+                            properties = scheme_props
+                            p0 = scheme_props[0]
+                            matched_loc_disp = f"{p0.get('Phase_Block')}, {p0.get('Society_Area')}".strip(", ") or parent_scheme
+                            broad_fallback_note = (
+                                f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
+                                f"lekin *{parent_scheme}* ke qareeb *{matched_loc_disp}* mein aapki requirements ke mutabiq yeh options available hain 👇"
+                            )
+        elif session.get("recommended_property"):
+            properties = [session["recommended_property"]]
+            session["recommended_property"] = None
+    except Exception as sheets_err:
+        logger.error(f"❌ Google Sheets search failed cleanly for {from_number}: {sheets_err}")
+        busy_msg = "Janab, system abhi thora busy hai, baraye meharbani kuch lamhon baad dobara try karein. 🙏"
+        send_whatsapp_text(tenant_id, from_number, busy_msg, wa_token)
+        chat_hist.append({"role": "assistant", "content": busy_msg})
+        return
     
     if properties:
         if broad_fallback_note:
@@ -1438,27 +1690,24 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
         if extra_count > 0:
             caption += f"\n\n*(💡 Aapki requirements ke mutabiq {extra_count} mazeed options available hain)*"
         
-        # Send TEXT with details first
+        # Send TEXT with details first; abort if primary message send fails
         msg_id = send_whatsapp_text(tenant_id, from_number, caption, wa_token)
-        
+        if not msg_id:
+            logger.error(f"⚠️ Failed to send property details card ({prop_id}) to {from_number}; aborting Visit button and Warm CRM push.")
+            return
+
         valid_images = [
             img for img in images 
             if img and str(img).startswith("http") and "[link" not in str(img).lower() and "placeholder" not in str(img).lower()
         ]
         
         if valid_images:
-            # Send wait message
             send_whatsapp_text(tenant_id, from_number, "Thora wait karein, main iski images bhej raha hu... 🖼️", wa_token)
-            
-            # Send IMAGES sequentially (Limit to 3 to prevent massive delays)
             for img_url in valid_images[:3]:
                 send_whatsapp_image(tenant_id, from_number, img_url, "", wa_token)
-                time.sleep(0.5)
             
-        if msg_id:
-            p["message_id"] = msg_id
-            sent_props.append(p)
-                
+        p["message_id"] = msg_id
+        sent_props.append(p)
         session["sent_properties"] = sent_props
         if len(sent_props) == 1:
             session["active_property"] = sent_props[0].get("ID")
@@ -1483,7 +1732,6 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
         except Exception as warm_err:
             logger.error(f"Failed to push warm lead in execute_property_search: {warm_err}")
         
-        time.sleep(2.0) # Ensure images arrive before buttons
         after_msg = "Inmein se koi pasand aaya ya mazeed options dekhne hain? 👇"
         btn_visit_id = f"visit_{prop_id}" if prop_id and prop_id != "N/A" else "visit_active"
         buttons = ["Sasta option 📉", "Koi aur option 🔄", {"id": btn_visit_id, "title": "Visit karna 📅"}]
@@ -1491,47 +1739,108 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
         
         chat_hist.append({"role": "assistant", "content": f"Sent {len(properties)} properties."})
     else:
-        # NO EXACT MATCH - Check for recommendations
-        rec = crm.search_similar_properties(
-            location=session.get("location"),
-            property_type=session.get("property_type"),
-            purpose=session.get("purpose"),
-            exclude_ids=exclude_ids,
-            budget=session.get("budget"),
-            bhk=session.get("bhk"),
-            exclude_signatures=exclude_signatures,
-            budget_is_range=is_budget_range
-        )
+        # NO EXACT MATCH - Check for diagnostic recommendations
+        try:
+            rec = crm.search_similar_properties(
+                location=session.get("location"),
+                property_type=session.get("property_type"),
+                purpose=session.get("purpose"),
+                exclude_ids=exclude_ids,
+                budget=session.get("budget"),
+                bhk=session.get("bhk"),
+                exclude_signatures=exclude_signatures,
+                budget_is_range=is_budget_range,
+                budget_min=budget_min
+            )
+        except Exception as rec_err:
+            logger.error(f"❌ Google Sheets fallback search failed cleanly for {from_number}: {rec_err}")
+            busy_msg = "Janab, system abhi thora busy hai, baraye meharbani kuch lamhon baad dobara try karein. 🙏"
+            send_whatsapp_text(tenant_id, from_number, busy_msg, wa_token)
+            chat_hist.append({"role": "assistant", "content": busy_msg})
+            return
         
         if rec:
             session["recommended_property"] = rec
             diag = rec.get("diagnostics", {})
             reason = diag.get("reason", "mixed")
+            failed = diag.get("failed_constraints") or []
             u_loc = str(session.get("location") or "is ilaqay").title()
-            p_loc = str(diag.get("prop_loc") or rec.get("Location") or "Karachi").title()
+            p_society = str(diag.get("prop_loc") or "").strip()
+            p_phase = str(diag.get("prop_phase") or "").strip()
+            p_loc = f"{p_phase}, {p_society}".strip(", ") if p_phase else (p_society or str(rec.get("Location") or "Karachi"))
             u_b_val = session.get("budget")
             p_b_val = rec.get("Raw_Budget")
             u_b_str = format_price_pk(u_b_val) if u_b_val else ""
             p_b_str = format_price_pk(p_b_val) if p_b_val else ""
             u_bhk = session.get("bhk")
             p_bhk = diag.get("prop_bhk")
-            ptype = str(session.get("property_type") or "ghar").lower()
-            ptype_display = "ghar" if ptype in ["house", "bangla", "ghar", "bungalow"] else ("flat" if ptype in ["flat", "apartment"] else ("plot" if ptype == "plot" else ptype))
+            ptype_raw = str(session.get("property_type") or "property").strip()
+            ptype = ptype_raw.lower()
+            u_type_disp = "ghar" if ptype in ["house", "bangla", "ghar", "bungalow"] else ("flat" if ptype in ["flat", "apartment"] else ptype_raw.title())
+            p_type_disp = str(diag.get("prop_type") or "Property").title()
 
-            # Lock recommendations & interactive buttons strictly to Roman Urdu
+            bhk_txt = f", *{p_bhk} bedrooms*" if p_bhk else ""
             bhk_r_txt = f"{u_bhk} bedrooms ka " if u_bhk else ""
-            if reason == "budget_higher":
-                msg = f"Janab, aapke bataye hue budget ({u_b_str}) ke andar {u_loc} mein {bhk_r_txt}{ptype_display} nahi mil saka 🔎\n\nLekin usi ilaqay ({u_loc}) mein ek behtareen option mila hai jiski Demand thori si ooper ({p_b_str}) hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-            elif reason == "nearby_location":
-                msg = f"Janab, {u_loc} mein aapke budget ({u_b_str}) ke mutabiq exact match nahi mila 🔎\n\nLekin aapke budget aur {f'{u_bhk} bedrooms' if u_bhk else 'requirements'} ke mutabiq bilkul qareebi ilaqay (*{p_loc}*) mein ek behtareen option mila hai (Demand {p_b_str}). Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-            elif reason == "bhk_diff":
-                msg = f"Janab, {u_loc} mein {u_bhk} bedrooms ka match nahi mil saka 🔎\n\nLekin usi ilaqay mein aapke budget ({u_b_str}) ke andar *{p_bhk} bedrooms* ka ek behtareen option mila hai (Demand {p_b_str}). Kya aap wo dekhna chahenge?"
-            elif reason == "location_and_budget":
-                msg = f"Janab, {u_loc} mein aapke budget ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option qareebi ilaqay (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-            else:
-                msg = f"Janab, aapki exact requirements ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
 
-            btn_list = ["Haan, dikhao ✨", "Change Req 🔄"]
+            if reason == "sub_location" or failed == ["sub_location"]:
+                msg = (
+                    f"Janab, *{u_loc}* mein exact match available nahi mila 🔎\n\n"
+                    f"Lekin sab se qareebi *{p_loc}* mein aapki requirements ke mutabiq *{p_type_disp}* "
+                    f"(Demand *{p_b_str}*{bhk_txt}) maujood hai. Kya main aapko yeh dikhaun? 👇"
+                )
+            elif reason in ("type_diff", "property_type") or failed == ["property_type"]:
+                msg = (
+                    f"Janab, *{u_loc}* mein is waqt *{u_type_disp}* available nahi mila 🔎\n\n"
+                    f"Lekin *{p_loc}* mein sab se qareebi option ek *{p_type_disp}* "
+                    f"(Demand *{p_b_str}*{bhk_txt}) maujood hai. Kya main aapko yeh dikhaun? 👇"
+                )
+            elif reason == "budget_higher" or failed == ["budget"]:
+                msg = (
+                    f"Janab, aapke budget (*{u_b_str}*) ke andar *{u_loc}* mein {bhk_r_txt}{u_type_disp} nahi mil saka 🔎\n\n"
+                    f"Lekin *{p_loc}* mein sab se qareebi *{p_type_disp}* thori alag Demand (*{p_b_str}*{bhk_txt}) mein maujood hai. Kya main aapko yeh dikhaun? 👇"
+                )
+            elif reason == "bhk_diff" or failed == ["bhk"]:
+                if p_bhk:
+                    msg = (
+                        f"Janab, *{u_loc}* mein exact *{u_bhk} bedrooms* ka match nahi mil saka 🔎\n\n"
+                        f"Lekin *{p_loc}* mein aapke budget (*{u_b_str}*) ke andar *{p_bhk} bedrooms* ka *{p_type_disp}* (Demand *{p_b_str}*) maujood hai. Kya main aapko yeh dikhaun? 👇"
+                    )
+                else:
+                    msg = (
+                        f"Janab, *{u_loc}* mein exact *{u_bhk} bedrooms* ka match nahi mil saka 🔎\n\n"
+                        f"Lekin *{p_loc}* mein aapke budget (*{u_b_str}*) ke andar *{p_type_disp}* (Demand *{p_b_str}*) maujood hai. Kya main aapko yeh dikhaun? 👇"
+                    )
+            elif reason == "nearby_location" or failed == ["location"]:
+                msg = (
+                    f"Janab, *{u_loc}* mein aapke budget (*{u_b_str}*) ke mutabiq exact match nahi mila 🔎\n\n"
+                    f"Lekin bilkul qareebi ilaqay *{p_loc}* mein *{p_type_disp}* (Demand *{p_b_str}*{bhk_txt}) maujood hai. Kya main aapko yeh dikhaun? 👇"
+                )
+            else:
+                # Diagnostic summary naming each exact unmatched constraint
+                constraint_labels = []
+                if "location" in failed:
+                    constraint_labels.append(f"*{u_loc}*")
+                elif "sub_location" in failed:
+                    constraint_labels.append(f"*{u_loc}* (exact block/phase)")
+                if "property_type" in failed:
+                    constraint_labels.append(f"*{u_type_disp}*")
+                if "budget" in failed and u_b_str:
+                    constraint_labels.append(f"*{u_b_str}* budget")
+                if "bhk" in failed and u_bhk:
+                    constraint_labels.append(f"*{u_bhk} bedrooms*")
+                if len(constraint_labels) > 1:
+                    failed_summary = ", ".join(constraint_labels[:-1]) + " aur " + constraint_labels[-1]
+                elif constraint_labels:
+                    failed_summary = constraint_labels[0]
+                else:
+                    failed_summary = "aapki exact requirements"
+                msg = (
+                    f"Janab, {failed_summary} ke mutabiq exact match nahi mil saka 🔎\n\n"
+                    f"Lekin sab se qareebi available real option *{p_loc}* mein *{p_type_disp}* "
+                    f"(Demand *{p_b_str}*{bhk_txt}) hai. Kya main aapko yeh dikhaun? 👇"
+                )
+
+            btn_list = ["Haan, dikhao ✅", "Change Req 🔄"]
 
             send_whatsapp_buttons(tenant_id, from_number, msg, btn_list, wa_token)
             chat_hist.append({"role": "assistant", "content": msg})
@@ -1576,7 +1885,7 @@ WORD_TO_NUM = {
     "sau": 100, "so": 100, "سو": 100, "सौ": 100,
 }
 
-CRORE_WORDS = ["crore", "crores", "karor", "karors", "cr", "کروڑ", "करोड़", "करोर"]
+CRORE_WORDS = ["crore", "crores", "karor", "karors", "cr", "کروڑ", "करोड़", "करोर", "करोड"]
 LAKH_WORDS = ["lakh", "lakhs", "lac", "lacs", "لاکھ", "लाख"]
 HAZAR_WORDS = ["hazar", "hazaar", "k", "ہزار", "हज़ार"]
 MILLION_WORDS = ["million", "mn", "m"]
@@ -1668,6 +1977,27 @@ def parse_budget_info(text: str):
     return None
 
 
+def _apply_budget_info(session: dict, b_info: dict):
+    """Apply single or range budget to session and strictly clear stale range flags on single budgets."""
+    if not b_info:
+        return
+    lo = b_info.get("min")
+    hi = b_info.get("amount")
+    is_range = bool(b_info.get("is_range")) and lo is not None and hi is not None and lo < hi
+    session["budget"] = hi
+    session["budget_min"] = lo if is_range else None
+    session["budget_is_range"] = is_range
+
+
+def _clear_search_outcome_flags(session: dict, clear_active: bool = True):
+    """Clear stale recommendation, confirmation, and active property flags when criteria change."""
+    session["recommended_property"] = None
+    session["search_confirmed"] = False
+    session["awaiting_confirmation"] = False
+    if clear_active:
+        session["active_property"] = None
+
+
 def parse_south_asian_budget(text: str):
     info = parse_budget_info(text)
     return info["amount"] if info else None
@@ -1688,15 +2018,17 @@ def extract_bhk(text: str, prop_type: str, last_ai: str):
         return int(match.group(1))
 
     if any(k in last_ai.lower() for k in ["bedroom", "bed", "room", "kamr"]):
-        words = text.split()
-        if len(words) <= 4:
-            r_only = re.match(r'^(\d+)\s*(?:-|to|se|ya|or)\s*(\d+)$', text.strip().lower())
-            if r_only:
-                a, b = int(r_only.group(1)), int(r_only.group(2))
+        t_strip = text.lower().strip()
+        r_only = re.fullmatch(r'\s*(\d{1,2})\s*(?:-|–|to|se|ya|or)\s*(\d{1,2})\s*(?:bhk|beds?|bedrooms?|kamr\w*)?\s*', t_strip)
+        if r_only:
+            a, b = int(r_only.group(1)), int(r_only.group(2))
+            if 1 <= a <= 15 and 1 <= b <= 15:
                 return f"{min(a, b)}-{max(a, b)}"
-            for w in words:
-                if w.isdigit() and 1 <= int(w) <= 15:
-                    return int(w)
+        single_only = re.fullmatch(r'\s*(\d{1,2})\s*(?:bhk|beds?|bedrooms?|kamr\w*)?\s*', t_strip)
+        if single_only:
+            v = int(single_only.group(1))
+            if 1 <= v <= 15:
+                return v
     return None
 
 
@@ -1743,7 +2075,7 @@ def extract_purpose(text: str):
     if not text:
         return None
     t_low = text.lower()
-    if re.search(r'\b(sell|bechna|bechni|bechnay|bechne|for sale)\b', t_low):
+    if re.search(r'\b(sell|bechna|bechni|bechnay|bechne)\b', t_low):
         return "sell"
     if re.search(r'\b(rent|kiraya|kiraye|kiray|lease|on rent)\b', t_low):
         return "rent"
@@ -2268,14 +2600,15 @@ def _location_already_specific(text_lower: str, generic_key: str) -> bool:
     """Check if the user's text already contains a specific sub-variant of the generic location.
     E.g., if generic_key is 'dha' and text contains 'dha phase 5', return True.
     """
+    if re.search(r'\b(?:block|phase|sector|precinct|no\.?)\s+[a-z0-9]+(?:-[a-z0-9]+)?\b', text_lower):
+        return True
     sorted_areas = sorted(KARACHI_AREAS, key=len, reverse=True)
     for area in sorted_areas:
         if area == generic_key:
             continue  # skip the generic itself
-        if area.startswith(generic_key) and area in text_lower and len(area) > len(generic_key):
+        if area.startswith(generic_key) and re.search(rf'(?<![a-z0-9]){re.escape(area)}(?![a-z0-9])', text_lower) and len(area) > len(generic_key):
             return True
-        # Also check patterns like "clifton block 3" where generic is "clifton"
-        if generic_key in area and area in text_lower and area != generic_key:
+        if generic_key in area and re.search(rf'(?<![a-z0-9]){re.escape(area)}(?![a-z0-9])', text_lower) and area != generic_key:
             return True
     return False
 
@@ -2304,11 +2637,11 @@ def extract_location(text: str, last_ai: str):
     # If user explicitly specifies a non-Karachi city, do not extract Karachi sub-areas (e.g. Lahore DHA)
     if any(re.search(r'\b' + re.escape(c) + r'\b', text_lower) for c in NON_KARACHI_CITIES):
         return None
-    # Check multi-word areas first (longer matches first)
+    # Check multi-word areas first (longer matches first) with strict word boundaries
     sorted_areas = sorted(KARACHI_AREAS, key=len, reverse=True)
     matched_loc = None
     for loc in sorted_areas:
-        if loc in text_lower:
+        if re.search(rf'(?<![a-z0-9]){re.escape(loc)}(?![a-z0-9])', text_lower):
             matched_loc = loc
             break
     if not matched_loc:
@@ -2325,14 +2658,14 @@ def extract_location(text: str, last_ai: str):
             break
 
     multi_m = re.search(
-        r'\b(block|phase|sector|precinct|no\.?)\s+([a-z0-9-]+(?:\s*(?:,|/|&|\bya\b|\bor\b|\band\b)\s*(?:block|phase|sector|precinct|no\.?)?\s*[a-z0-9-]+)+)',
+        r'\b(block|phase|sector|precinct|no\.?)\s+([a-z0-9-]+(?:\s*(?:,|/|&|\bya\b|\baur\b|\bor\b|\band\b)\s*(?:block|phase|sector|precinct|no\.?)?\s*[a-z0-9-]+)+)',
         text_lower
     )
     if multi_m:
         prefix = multi_m.group(1).rstrip('.').title()
         raw_vals = multi_m.group(2)
         vals = []
-        for part in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', raw_vals):
+        for part in re.split(r'[,/|&]+|\bya\b|\baur\b|\bor\b|\band\b', raw_vals):
             p_clean = re.sub(r'^(?:block|phase|sector|precinct|no\.?)\s+', '', part.strip()).strip()
             # Guard against trailing words like 'mein', 'ke', 'ka'
             p_clean = re.split(r'\s+', p_clean)[0] if p_clean else ""
@@ -2346,7 +2679,35 @@ def extract_location(text: str, last_ai: str):
             )
             return f"{canonical_parent} ({prefix} {', '.join(vals)})"
 
-    return matched_loc.title()
+    # Preserve single inline Phase/Block/Sector qualifiers (e.g. 'Defence Phase 5', 'Gulshan Block 13-D')
+    single_m = re.search(r'\b(block|phase|sector|precinct|no\.?)\s+([a-z0-9]+(?:-[a-z0-9]+)?)\b', text_lower)
+    if single_m:
+        prefix = single_m.group(1).rstrip('.').title()
+        val_clean = re.split(r'\s+', single_m.group(2).strip())[0]
+        if val_clean and val_clean not in ["mein", "me", "ka", "ke", "ki", "ko", "se", "for"]:
+            already_has_exact_val = bool(re.search(rf'(?<![a-z0-9]){re.escape(val_clean)}(?![a-z0-9])', matched_loc))
+            if not already_has_exact_val and not matched_loc.startswith(("phase ", "block ", "sector ", "precinct ", "no ")):
+                val_disp = val_clean.upper() if len(val_clean) == 1 and val_clean.isalpha() else val_clean.title()
+                if parent_key in ["dha", "defence"]:
+                    p_disp = "Defence" if "defence" in matched_loc else "DHA"
+                elif parent_key in ["gulshan", "gulshan-e-iqbal", "gulshan e iqbal"]:
+                    p_disp = "Gulshan-e-Iqbal"
+                elif parent_key in ["johar", "gulistan-e-johar", "gulistan e johar"]:
+                    p_disp = "Gulistan-e-Johar"
+                elif parent_key in ["pechs", "pech"]:
+                    p_disp = "PECHS"
+                elif parent_key in ["fb area", "federal b area"]:
+                    p_disp = "FB Area"
+                else:
+                    p_disp = parent_key.title()
+                return f"{p_disp} {prefix} {val_disp}"
+
+    out_loc = matched_loc.title()
+    out_loc = re.sub(r'\bDha\b', 'DHA', out_loc)
+    out_loc = re.sub(r'\bPechs\b', 'PECHS', out_loc)
+    out_loc = re.sub(r'\bFb Area\b', 'FB Area', out_loc)
+    out_loc = re.sub(r'\bSmchs\b', 'SMCHS', out_loc)
+    return out_loc
 
 # =========================================================================================
 # LLM ENGINE
@@ -2365,7 +2726,7 @@ OUTPUT ONLY JSON.
   "budget": integer | null,
   "user_name": "string | null",
   "funnel_state": "AWAITING_VISIT_INFO" | null,
-  "reply_text": "Natural response mirroring the user's script (Pure Urdu script if user wrote in Urdu script; Pure Roman Urdu if user wrote in Roman Urdu; English if user wrote in English). NO SCRIPT MIXING."
+  "reply_text": "Response STRICTLY in pure Roman Urdu (English alphabet only, e.g. 'Janab...'). Switch to English ONLY if user explicitly typed English text. NEVER output Urdu Arabic script or Devanagari. NO SCRIPT MIXING."
 }
 
 <core_identity>
@@ -2550,7 +2911,7 @@ def _trim_messages(messages: list, max_history: int = 10, max_content_len: int =
     return system + non_system
 
 
-LLM_CALL_TIMEOUT = 3.0  # Hard limit per API call (seconds)
+LLM_CALL_TIMEOUT = 4.0  # Hard limit per API call (seconds)
 
 # Helper: detect rate-limit / quota errors by message text
 def _is_rate_limit_err(err: Exception) -> bool:
@@ -2559,20 +2920,28 @@ def _is_rate_limit_err(err: Exception) -> bool:
 
 
 def chat_completion_fallback(messages: list):
-    """6-Tier LLM fallback with per-tier dual-key rotation and 3s hard timeouts."""
+    """6-Tier LLM fallback with per-tier dual-key rotation and 9s global serverless deadline."""
+    t0 = time.time()
     messages = _trim_messages(messages)
+
+    def _deadline_exceeded() -> bool:
+        return (time.time() - t0) > 9.0
 
     # ===================================================================
     # TIER 1: Groq — dual-key rotation across reliable JSON models
     # Key 1 fails on 429? → instantly retry same model with Key 2
     # ===================================================================
-    if GROQ_CLIENTS:
+    if GROQ_CLIENTS and not _deadline_exceeded():
         groq_models = [
-            "openai/gpt-oss-120b",        # Tier-1 Primary: Reliable JSON generation on Groq
-            "qwen/qwen3.8-27b",           # Tier-1 Secondary: Fast fallback (capped max_tokens for OTPM)
+            "qwen/qwen3.8-27b",           # Tier-1 Primary: Fast, reliable JSON generation (capped max_tokens for OTPM)
+            "openai/gpt-oss-120b",        # Tier-1 Secondary: Fallback on Groq
         ]
         for model_name in groq_models:
+            if _deadline_exceeded():
+                break
             for idx, gclient in enumerate(GROQ_CLIENTS, 1):
+                if _deadline_exceeded():
+                    break
                 try:
                     logger.info(f"🤖 [T1-Groq] Key{idx} → {model_name}")
                     comp = gclient.chat.completions.create(
@@ -2592,7 +2961,7 @@ def chat_completion_fallback(messages: list):
     # ===================================================================
     # TIER 2: OpenRouter — dual-key rotation across 5 free models
     # ===================================================================
-    if OPENROUTER_KEYS:
+    if OPENROUTER_KEYS and not _deadline_exceeded():
         or_models = [
             "meta-llama/llama-3.1-8b-instruct:free",
             "google/gemma-4-31b-it:free",
@@ -2601,7 +2970,11 @@ def chat_completion_fallback(messages: list):
             "openrouter/free",
         ]
         for model_name in or_models:
+            if _deadline_exceeded():
+                break
             for idx, or_key in enumerate(OPENROUTER_KEYS, 1):
+                if _deadline_exceeded():
+                    break
                 try:
                     logger.info(f"🔀 [T2-OpenRouter] Key{idx} → {model_name}")
                     res = requests.post(
@@ -2633,15 +3006,17 @@ def chat_completion_fallback(messages: list):
         logger.error("❌ [T2-OpenRouter] All models/keys exhausted — moving to Tier 3...")
 
     # ===================================================================
-    # TIER 3: Gemini 2.0 Flash — dual-key rotation
+    # TIER 3: Gemini 2.5 Flash — dual-key rotation
     # ===================================================================
-    if GEMINI_KEYS:
+    if GEMINI_KEYS and not _deadline_exceeded():
         for idx, gem_key in enumerate(GEMINI_KEYS, 1):
+            if _deadline_exceeded():
+                break
             try:
-                logger.info(f"🔄 [T3-Gemini] Key{idx} → gemini-3.6-flash")
+                logger.info(f"🔄 [T3-Gemini] Key{idx} → gemini-2.5-flash")
                 res = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/openai/chat/completions?key={gem_key}",
-                    json={"model": "gemini-3.6-flash", "messages": messages, "temperature": 0.4, "response_format": {"type": "json_object"}},
+                    json={"model": "gemini-2.5-flash", "messages": messages, "temperature": 0.4, "response_format": {"type": "json_object"}},
                     timeout=LLM_CALL_TIMEOUT
                 )
                 if res.status_code == 200:
@@ -2662,8 +3037,10 @@ def chat_completion_fallback(messages: list):
     # TIER 4 (PLAN D — STEALTH): Ox Alpha via OpenRouter (OpenAI SDK)
     # Dual-key rotation on same model
     # ===================================================================
-    if OPENROUTER_KEYS:
+    if OPENROUTER_KEYS and not _deadline_exceeded():
         for idx, or_key in enumerate(OPENROUTER_KEYS, 1):
+            if _deadline_exceeded():
+                break
             try:
                 logger.info(f"🥷 [T4-PlanD] Key{idx} → stealth/ox-alpha")
                 or_client = OpenAI(
@@ -2689,8 +3066,10 @@ def chat_completion_fallback(messages: list):
     # ===================================================================
     # TIER 5 (PLAN E): Cohere command-r
     # ===================================================================
-    if COHERE_KEYS:
+    if COHERE_KEYS and not _deadline_exceeded():
         for idx, co_key in enumerate(COHERE_KEYS, 1):
+            if _deadline_exceeded():
+                break
             try:
                 logger.info(f"🟡 [T5-PlanE-Cohere] Key{idx} → command-r")
                 # Cohere v2 uses OpenAI-compatible chat endpoint
@@ -2714,13 +3093,15 @@ def chat_completion_fallback(messages: list):
                 logger.error(f"❌ [T5-PlanE-Cohere] Key{idx} failed: {str(e)[:120]}")
         logger.error("❌ [T5-PlanE-Cohere] All keys exhausted — moving to Plan F...")
     else:
-        logger.warning("⚠️ [T5-PlanE-Cohere] No COHERE_API_KEY found — skipping.")
+        logger.warning("⚠️ [T5-PlanE-Cohere] No COHERE_API_KEY found or deadline hit — skipping.")
 
     # ===================================================================
     # TIER 6 (PLAN F): Nvidia Nemotron via Kilo AI gateway
     # ===================================================================
-    if KILO_KEYS:
+    if KILO_KEYS and not _deadline_exceeded():
         for idx, kilo_key in enumerate(KILO_KEYS, 1):
+            if _deadline_exceeded():
+                break
             try:
                 logger.info(f"🟣 [T6-PlanF-Kilo] Key{idx} → nvidia/nemotron-3-ultra-550b")
                 kilo_client = OpenAI(
@@ -2744,9 +3125,9 @@ def chat_completion_fallback(messages: list):
                 logger.error(f"❌ [T6-PlanF-Kilo] Key{idx} failed: {str(e)[:120]}")
         logger.error("❌ [T6-PlanF-Kilo] All keys exhausted.")
     else:
-        logger.warning("⚠️ [T6-PlanF-Kilo] No KILO_API_KEY found — skipping.")
+        logger.warning("⚠️ [T6-PlanF-Kilo] No KILO_API_KEY found or deadline hit — skipping.")
 
-    logger.error("❌ ALL 6 TIERS FAILED — Emergency hardcoded response sent.")
+    logger.error("❌ LLM tiers exhausted/deadline exceeded — Emergency hardcoded response sent.")
     return "Janab, system par is waqt thora load hai... 10 second baad dobara bhejein."
 
 
@@ -2773,20 +3154,20 @@ class RateLimiter:
     def is_allowed(self, key: str, max_requests: int = 10, window_seconds: int = 60) -> tuple:
         now = time.time()
         
-        # 1. Try Upstash Redis REST API if configured
+        # 1. Try Upstash Redis REST API if configured (NX initial key creation keeps fixed TTL window)
         if self.use_redis:
             try:
                 redis_key = f"ratelimit:{key}"
                 url = f"{self.upstash_url}/pipeline"
                 headers = {"Authorization": f"Bearer {self.upstash_token}"}
                 commands = [
-                    ["INCR", redis_key],
-                    ["EXPIRE", redis_key, str(window_seconds)]
+                    ["SET", redis_key, "0", "EX", str(window_seconds), "NX"],
+                    ["INCR", redis_key]
                 ]
                 res = requests.post(url, headers=headers, json=commands, timeout=2.0)
                 if res.status_code == 200:
                     resp_json = res.json()
-                    current_count = resp_json[0].get("result", 1)
+                    current_count = int(resp_json[1].get("result", 1))
                     return (current_count <= max_requests, current_count)
             except Exception as e:
                 logger.warning(f"⚠️ Upstash Redis ping failed: {e}. Falling back to in-memory store.")
@@ -2809,6 +3190,38 @@ class RateLimiter:
                 self._cleanup_stale_keys(cutoff)
                 
             return (True, len(valid_timestamps))
+
+    def set_nx_ex(self, key: str, value: str, ex_seconds: int):
+        """Atomic Redis SET key value NX EX; returns True (acquired), False (exists), or None (unavailable)."""
+        if not self.use_redis:
+            return None
+        try:
+            res = requests.post(
+                f"{self.upstash_url}/pipeline",
+                headers={"Authorization": f"Bearer {self.upstash_token}"},
+                json=[["SET", key, str(value), "EX", str(int(ex_seconds)), "NX"]],
+                timeout=2.0
+            )
+            if res.status_code == 200:
+                result = res.json()[0].get("result")
+                return result == "OK"
+        except Exception as e:
+            logger.warning(f"⚠️ Upstash SET NX failed for '{key}': {e}")
+        return None
+
+    def delete_key(self, key: str):
+        """Delete a Redis lock/dedup key cleanly."""
+        if not self.use_redis:
+            return
+        try:
+            requests.post(
+                f"{self.upstash_url}/pipeline",
+                headers={"Authorization": f"Bearer {self.upstash_token}"},
+                json=[["DEL", key]],
+                timeout=2.0
+            )
+        except Exception as e:
+            logger.warning(f"⚠️ Upstash DEL failed for '{key}': {e}")
 
     def should_warn_user(self, phone: str, cooldown_seconds: int = 60) -> bool:
         """Ensures rate-limited users are sent at most ONE warning message per cooldown period."""
@@ -2837,9 +3250,7 @@ def verify_meta_signature(raw_body: bytes, signature_header: str | None, app_sec
     Returns (is_valid: bool, reason: str).
     """
     if not app_secret:
-        # Permissive notice: If developer hasn't configured META_APP_SECRET yet in .env/Render,
-        # we log a notice so legitimate live traffic is not broken prior to adding the key.
-        return (True, "SKIPPED_NO_SECRET")
+        return (False, "META_APP_SECRET not configured")
 
     if not signature_header:
         return (False, "Missing X-Hub-Signature-256 header")
@@ -2870,7 +3281,7 @@ def root():
 @app.get('/webhook')
 @app.get('/api/whatsapp-webhook')
 def verify_webhook(request: Request):
-    if request.query_params.get("hub.verify_token") == MY_VERIFY_TOKEN:
+    if MY_VERIFY_TOKEN and request.query_params.get("hub.verify_token") == MY_VERIFY_TOKEN:
         return PlainTextResponse(content=str(request.query_params.get("hub.challenge") or ""))
     return PlainTextResponse(content="Error", status_code=403)
 
@@ -2883,21 +3294,15 @@ async def receive_webhook(request: Request):
     else:
         client_ip = request.client.host if request.client else "unknown"
 
-    # Layer 1: HTTP IP Rate Limiter (Protects server from external DDoS / scrapers)
-    allowed, req_count = rate_limiter.is_allowed(f"ip:{client_ip}", max_requests=120, window_seconds=60)
-    if not allowed:
-        logger.warning(f"🚨 HTTP Rate limit exceeded for IP {client_ip} ({req_count} reqs in 60s). Returning 429.")
-        return JSONResponse(status_code=429, content={"detail": "Too many requests. Please slow down."})
-
     # Read raw body bytes once for HMAC verification and JSON parsing
     raw_body = await request.body()
 
-    # Layer 2: Meta HMAC-SHA256 Signature Verification (Blocks fake Postman / script payloads)
+    # Layer 1: Meta HMAC-SHA256 Signature Verification (Fail-closed; blocks fake Postman/script payloads)
     signature_header = request.headers.get("X-Hub-Signature-256")
     is_valid, reason = verify_meta_signature(raw_body, signature_header, META_APP_SECRET)
     if not is_valid:
         logger.warning(f"🚨 [HMAC REJECT] Unauthorized webhook request from IP {client_ip}: {reason}. Dropping request.")
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized: Invalid or missing X-Hub-Signature-256."})
+        return JSONResponse(status_code=401, content={"detail": f"Unauthorized: {reason}."})
 
     try:
         data = json.loads(raw_body.decode("utf-8"))
@@ -2905,7 +3310,7 @@ async def receive_webhook(request: Request):
         return PlainTextResponse(content="Bad Request: Invalid JSON", status_code=400)
 
     # Fast short-circuit for Meta status updates (delivered/read/sent) with empty messages:
-    # Return 200 OK immediately without touching Supabase or launching thread workers.
+    # Check BEFORE HTTP IP rate limiter so delivery/read receipts never trigger 429 blocks.
     has_messages = any(
         bool(change.get("value", {}).get("messages"))
         for entry in (data.get("entry") or [])
@@ -2914,6 +3319,12 @@ async def receive_webhook(request: Request):
     if not has_messages:
         logger.info("ℹ️ Status update / empty messages webhook — returning 200 OK without Supabase call.")
         return PlainTextResponse(content="OK")
+
+    # Layer 2: HTTP IP Rate Limiter (Applied after status-update short-circuit)
+    allowed, req_count = rate_limiter.is_allowed(f"ip:{client_ip}", max_requests=120, window_seconds=60)
+    if not allowed:
+        logger.warning(f"🚨 HTTP Rate limit exceeded for IP {client_ip} ({req_count} reqs in 60s). Returning 429.")
+        return JSONResponse(status_code=429, content={"detail": "Too many requests. Please slow down."})
 
     # Await full processing inside a worker thread before returning 200 OK
     # so serverless runtimes (e.g. Vercel) do not freeze execution mid-flight.
@@ -2950,20 +3361,28 @@ def process_whatsapp_data(data: dict):
             logger.info(f"📨 Messages count: {len(msgs)}")
             
             for msg in msgs:
+              lock_key = None
+              lock_acquired = False
+              redis_claimed = None
               try:
                 from_number = msg["from"]
                 msg_id = msg.get("id")
-                logger.info(f"📩 Message from {from_number} | type={msg.get('type')} | id={msg_id}")
-                
-                # Dedup Engine
+                msg_type = msg.get("type")
+                logger.info(f"📩 Message from {from_number} | type={msg_type} | id={msg_id}")
+
+                if msg_type in ("reaction", "system", "unsupported"):
+                    logger.info(f"ℹ️ Ignoring non-actionable message type='{msg_type}' from {from_number}")
+                    continue
+
+                # Layer 1a: Fast Warm-Instance Dedup Check (No 'menu' exemption)
                 now = time.time()
-                if msg_id in PROCESSED_MSG_IDS:
-                    msg_body = msg.get("text", {}).get("body", "").lower()
-                    if msg_body != "menu": continue
-                PROCESSED_MSG_IDS[msg_id] = now
+                if msg_id and msg_id in PROCESSED_MSG_IDS:
+                    logger.info(f"⏭️ Duplicate wamid ignored (memory): {msg_id}")
+                    continue
                 stale = [k for k, v in PROCESSED_MSG_IDS.items() if now - v > 300]
-                for k in stale: del PROCESSED_MSG_IDS[k]
-                
+                for k in stale:
+                    del PROCESSED_MSG_IDS[k]
+
                 # Layer 2: Per-Phone Rate Limiter (Protects AI, Whisper, Supabase & Google Sheets from abuse)
                 phone_key = f"phone:{from_number}"
                 allowed, req_count = rate_limiter.is_allowed(phone_key, max_requests=10, window_seconds=60)
@@ -2973,9 +3392,49 @@ def process_whatsapp_data(data: dict):
                         warning_text = "Janab, aap bohat tezi se messages bhej rahe hain. ⏳ Baraye meharbani kuch lamhay intezar karein taake main aapki behtar madad kar sakun."
                         send_whatsapp_text(tenant_id, from_number, warning_text, wa_token)
                     continue
-                
+
+                # Layer 1b: Atomic Redis wamid Dedup + Short Per-User Distributed Lock
+                if msg_id:
+                    redis_claimed = rate_limiter.set_nx_ex(f"dedup:{msg_id}", "1", 86400)
+                    if redis_claimed is False:
+                        logger.info(f"⏭️ Duplicate wamid ignored (Redis): {msg_id}")
+                        PROCESSED_MSG_IDS[msg_id] = now
+                        continue
+
+                lock_key = f"lock:{tenant_id}:{from_number}"
+                for _ in range(4):
+                    acq = rate_limiter.set_nx_ex(lock_key, "1", 20)
+                    if acq is True:
+                        lock_acquired = True
+                        break
+                    if acq is None:
+                        break
+                    time.sleep(0.25)
+
+                session = get_user_session(from_number, tenant_id)
+                if session is None:
+                    if redis_claimed and msg_id:
+                        rate_limiter.delete_key(f"dedup:{msg_id}")
+                    send_whatsapp_text(tenant_id, from_number, "Janab, thori der baad dobara bhejein.", wa_token)
+                    continue
+
+                # Layer 1c: Supabase Dedup Fallback (when Upstash Redis is unconfigured/unavailable)
+                if redis_claimed is None and msg_id and msg_id in (session.get("processed_msg_ids") or []):
+                    logger.info(f"⏭️ Duplicate wamid ignored (Supabase): {msg_id}")
+                    PROCESSED_MSG_IDS[msg_id] = now
+                    continue
+
+                def _save_turn_session(mark_processed: bool = True):
+                    if mark_processed and msg_id:
+                        p_ids = list(session.get("processed_msg_ids") or [])
+                        if msg_id in p_ids:
+                            p_ids.remove(msg_id)
+                        p_ids.append(msg_id)
+                        session["processed_msg_ids"] = p_ids[-30:]
+                        PROCESSED_MSG_IDS[msg_id] = time.time()
+                    return save_user_session(from_number, tenant_id, session)
+
                 msg_body, btn_id = "", ""
-                msg_type = msg.get("type")
                 context_msg_id = msg.get("context", {}).get("id")
                 
                 if msg_type == "text":
@@ -2996,22 +3455,23 @@ def process_whatsapp_data(data: dict):
                         if not cleaned:
                             # Only abuses, no useful content
                             send_whatsapp_text(tenant_id, from_number, "Janab, meherbani karke property se mutaliq sawal kijiye. Main aapki puri madad karne ke liye hazir hun! 🏠✨", wa_token)
+                            _save_turn_session()
                             continue
                         msg_body = cleaned
                         if had_abuses:
                             logger.info(f"🧹 Profanity stripped from voice note. Original: '{transcription[:60]}' → Cleaned: '{cleaned[:60]}'")
                     else:
                         send_whatsapp_text(tenant_id, from_number, "Janab apki voice suni mein ne network issue ya background noise ki waja se mein smjh nhi paya dubara krdein aap", wa_token)
-                        return
+                        _save_turn_session()
+                        continue
                 else:
                     lock_msg = f"Arre wah, seedha {msg_type}? Lekin ek choti si rukawat hai, yeh demo version hai, isliye live media-scanning ka feature abhi restricted rakha gaya hai taake server load na barhe. Asli version mein AI khud tasveer parh kar rate bata deta hai. Batayein, filhal text mein koi property search karni hai?"
                     send_whatsapp_text(tenant_id, from_number, lock_msg, wa_token)
-                    return
+                    _save_turn_session()
+                    continue
                 
                 if not msg_body: continue
                 logger.info(f"💬 Processing: '{msg_body}' from {from_number}")
-                
-                session = get_user_session(from_number, tenant_id)
                 
                 # Contextual Reply / Disambiguation
                 sent_props = session.get("sent_properties", [])
@@ -3021,16 +3481,16 @@ def process_whatsapp_data(data: dict):
                             session["active_property"] = sp.get("ID")
                             break
                             
-                # If no context match, check for 2-digit ID match in text
+                # If no context match, pin active property ONLY on strict explicit 2-digit ID reply
                 if sent_props and session.get("active_property") is None:
-                    matches = re.findall(r'\b\d{2}\b', msg_body)
-                    if matches:
-                        for m in matches:
-                            for sp in sent_props:
-                                pid = str(sp.get("ID", ""))
-                                if pid.endswith(m):
-                                    session["active_property"] = pid
-                                    break
+                    m_pin = re.fullmatch(r'\s*(?:id\s*)?(\d{2})\s*', msg_body.lower())
+                    if m_pin:
+                        pin_digits = m_pin.group(1)
+                        for sp in sent_props:
+                            pid = str(sp.get("ID", ""))
+                            if pid.endswith(pin_digits):
+                                session["active_property"] = pid
+                                break
                 chat_hist = session["chat_history"]
                 last_ai = chat_hist[-1]["content"] if chat_hist else ""
                 
@@ -3104,8 +3564,9 @@ def process_whatsapp_data(data: dict):
                         session.setdefault("archived_intents", []).append(archived)
 
                     # Reset only active search funnel variables; PRESERVE customer profile (user_name, sent_properties, chat_history, archived_intents)
-                    for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
+                    for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "budget_min", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
                         session[key] = None
+                    session["budget_is_range"] = False
                     session["awaiting_confirmation"] = False
                     session["search_confirmed"] = False
                     session["sub_location_pending"] = False
@@ -3120,8 +3581,8 @@ def process_whatsapp_data(data: dict):
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
                     save_chat_history(from_number, tenant_id, "assistant", menu_msg)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
                 # 2. GREETING HANDLING (Zero LLM cost)
                 if is_greeting:
@@ -3145,8 +3606,8 @@ def process_whatsapp_data(data: dict):
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", reply_txt)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                     # RETURNING USER (Has past property / search context - SMART RESUME)
                     if has_returning_context:
@@ -3157,8 +3618,8 @@ def process_whatsapp_data(data: dict):
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", greet_text)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                     # NEW USER (No context at all - Clean Welcome)
                     else:
@@ -3169,46 +3630,61 @@ def process_whatsapp_data(data: dict):
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", new_msg)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                 if session.get("funnel_state") == "AWAITING_NEW_BUDGET":
-                    new_budget = parse_south_asian_budget(msg_body)
-                    if new_budget:
-                        session["budget"] = new_budget
+                    new_b_info = parse_budget_info(msg_body)
+                    if new_b_info:
+                        _apply_budget_info(session, new_b_info)
+                        _clear_search_outcome_flags(session)
                         session["funnel_state"] = None
                         session["awaiting_confirmation"] = True
                         conf_msg = format_search_confirmation(session)
                         send_whatsapp_buttons(tenant_id, from_number, conf_msg, ["Confirm", "Change"], wa_token)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        chat_hist.append({"role": "user", "content": msg_body})
+                        chat_hist.append({"role": "assistant", "content": conf_msg})
+                        session["chat_history"] = chat_hist[-50:]
+                        _save_turn_session()
+                        continue
                     else:
                         send_whatsapp_text(tenant_id, from_number, "Maazrat, main budget samajh nahi saka. Baraye meherbani naya budget durust andaaz mein batayein (jaise: '5 Crore').", wa_token)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                 # ─── SUB-LOCATION RESPONSE handler ──────────────────────────
-                # When bot asked for sub-variant (phase/block/sector) and user responds
-                if session.get("sub_location_pending") and session.get("location"):
+                # When bot asked for sub-variant (phase/block/sector) and user responds (skip on button clicks)
+                sub_location_just_resolved = False
+                if session.get("sub_location_pending") and session.get("location") and not btn_id:
                     loc_lower = session["location"].lower()
-                    # Try to extract a more specific location from user's reply
-                    specific_loc = extract_location(msg_body, last_ai)
-                    if specific_loc:
-                        specific_lower = specific_loc.lower()
-                        # Check if this is indeed a sub-variant of the current location
+                    combined_specific = extract_location(f"{session['location']} {msg_body}", last_ai)
+                    standalone_loc = extract_location(msg_body, last_ai)
+                    is_bare_sub = bool(standalone_loc and re.match(r'^(phase|block|sector|precinct|no\.?)\b', standalone_loc.lower()))
+
+                    if combined_specific and combined_specific.lower() != loc_lower:
+                        session["location"] = combined_specific
+                        session["sub_location_pending"] = False
+                        session["sub_location_prompt"] = None
+                        sub_location_just_resolved = True
+                        _clear_search_outcome_flags(session)
+                        logger.info(f"📍 Sub-location resolved via parent combination: '{combined_specific}'")
+                    elif standalone_loc and not is_bare_sub:
+                        specific_lower = standalone_loc.lower()
                         if specific_lower != loc_lower and (
-                            specific_lower.startswith(loc_lower) or 
+                            specific_lower.startswith(loc_lower) or
                             loc_lower in specific_lower or
                             _location_already_specific(msg_body.lower(), loc_lower)
                         ):
-                            session["location"] = specific_loc
+                            session["location"] = standalone_loc
                             session["sub_location_pending"] = False
                             session["sub_location_prompt"] = None
-                            logger.info(f"📍 Sub-location resolved: '{specific_loc}'")
+                            sub_location_just_resolved = True
+                            _clear_search_outcome_flags(session)
+                            logger.info(f"📍 Sub-location resolved: '{standalone_loc}'")
                         elif specific_lower in KARACHI_AREAS:
-                            # User gave a completely different location — update it
-                            session["location"] = specific_loc
-                            # Check if new location also has sub-variants
+                            # User explicitly switched to a different parent Karachi area
+                            session["location"] = standalone_loc
+                            _clear_search_outcome_flags(session)
                             new_sub = LOCATION_SUB_VARIANTS.get(specific_lower)
                             if new_sub and not _location_already_specific(msg_body.lower(), specific_lower):
                                 session["sub_location_pending"] = True
@@ -3216,14 +3692,14 @@ def process_whatsapp_data(data: dict):
                             else:
                                 session["sub_location_pending"] = False
                                 session["sub_location_prompt"] = None
+                                sub_location_just_resolved = True
                     else:
-                        # User might have typed just "phase 5" or "block 3" etc.
-                        # Try to combine with existing location
+                        # Fallback pattern matching for bare "phase 5", "block 3", etc.
                         sub_patterns = [
-                            (r'phase\s*(\d+)', 'phase'),
-                            (r'block\s*(\w+)', 'block'),
-                            (r'sector\s*(\w+)', 'sector'),
-                            (r'precinct\s*(\d+\w*)', 'precinct'),
+                            (r'phase\s*(\d+[a-z-]*)', 'phase'),
+                            (r'block\s*([a-z0-9-]+)', 'block'),
+                            (r'sector\s*([a-z0-9-]+)', 'sector'),
+                            (r'precinct\s*(\d+[a-z0-9-]*)', 'precinct'),
                             (r'no\.?\s*(\d+)', 'no'),
                             (r'number\s*(\d+)', 'no'),
                         ]
@@ -3232,20 +3708,20 @@ def process_whatsapp_data(data: dict):
                             if m:
                                 sub_val = m.group(1)
                                 combined = f"{session['location']} {keyword} {sub_val}".lower()
-                                # Check if this combined name exists in our areas list
                                 if combined in KARACHI_AREAS:
                                     session["location"] = combined.title()
                                 else:
-                                    # Even if not in list, set it as location for search
                                     session["location"] = f"{session['location']} {keyword.title()} {sub_val.upper() if len(sub_val) == 1 else sub_val}"
                                 session["sub_location_pending"] = False
                                 session["sub_location_prompt"] = None
+                                sub_location_just_resolved = True
+                                _clear_search_outcome_flags(session)
                                 logger.info(f"📍 Sub-location built from pattern: '{session['location']}'")
                                 break
-                        
+
                         # If user says "koi bhi" / "any" / skip → accept general location
                         skip_words = ["koi bhi", "koi", "any", "farq nahi", "kuch bhi", "jo bhi", "skip", "general", "sab"]
-                        if any(sw in msg_body.lower() for sw in skip_words):
+                        if any(re.search(rf'(?<!\w){re.escape(sw)}(?!\w)', msg_body.lower()) for sw in skip_words):
                             session["sub_location_pending"] = False
                             session["sub_location_prompt"] = None
                             logger.info(f"📍 User skipped sub-location, keeping general: '{session['location']}'")
@@ -3266,14 +3742,14 @@ If it's just a name or a greeting+name, return true. If it's a question about th
 Respond in JSON format only:
 {{"is_name": boolean}}
 """
-                        is_name = True
+                        is_name = False
                         try:
                             res = chat_completion_fallback([
                                 {"role": "system", "content": "You are a helpful JSON-only assistant."},
                                 {"role": "user", "content": verification_prompt}
                             ])
                             ver_data = extract_clean_json(res)
-                            is_name = ver_data.get("is_name", True)
+                            is_name = bool(ver_data.get("is_name", False))
                         except Exception as e:
                             logger.error(f"LLM verification failed for visit info: {e}")
 
@@ -3293,8 +3769,8 @@ Respond in JSON format only:
                             if not found_id and len(sent_props) > 1:
                                 # Couldn't find ID, ask again
                                 send_whatsapp_text(tenant_id, from_number, "Maazrat, mujhe property ID samajh nahi aayi. Baraye meherbani property ID ke aakhri 2 digits lazmi likhein.", wa_token)
-                                save_user_session(from_number, tenant_id, session)
-                                return
+                                _save_turn_session()
+                                continue
                                 
                             # Extract Name (Remove the digits from text)
                             name = re.sub(r'\b\d{2}\b', '', msg_body).strip()
@@ -3305,14 +3781,15 @@ Respond in JSON format only:
                                     if len(parts) > 1 and parts[-1].strip():
                                         name = parts[-1].strip().rstrip(".!?")
                                         break
-                            if not name or len(name) > 35 or any(q in name.lower() for q in ["?", "kitne", "hai", "kya", "bhai", "mein"]):
+                            name_words_low = set(re.findall(r'\w+', name.lower()))
+                            if not name or len(name) > 35 or "?" in name or (name_words_low & {"kitne", "kya", "bhai", "mein"}):
                                 name = session.get("user_name") or "Customer"
                             session["user_name"] = name.title()
                             
-                            crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                            crm = get_crm(tenant_config.get("property_sheet_name", ""))
                             b_val = session.get("budget")
-                            budget_str = f"Rs {b_val:,}" if isinstance(b_val, (int, float)) else str(b_val or "N/A")
-                            crm.upsert_buyer_lead(
+                            budget_str = f"Rs {format_price_pk(b_val)}" if b_val else "N/A"
+                            ok = crm.upsert_buyer_lead(
                                 phone=from_number,
                                 name=name.title(),
                                 location=session.get("location") or "N/A",
@@ -3322,51 +3799,22 @@ Respond in JSON format only:
                                 lead_status="Hot (Visit/Urgent)",
                                 details=f"Physical Visit Booked for Property {found_id or 'Unknown'}"
                             )
-                            session["funnel_state"] = "COMPLETED"
-                            
-                            save_msg = "Aapka message hamare agent tak chala gaya hai! Hum jald hi aapse visit ke hawale se raabta karenge. Shukriya! 🤝"
+                            if ok:
+                                session["funnel_state"] = "COMPLETED"
+                                save_msg = "Aapka message hamare agent tak chala gaya hai! Hum jald hi aapse visit ke hawale se raabta karenge. Shukriya! 🤝"
+                            else:
+                                save_msg = "Maazrat, visit request save karne mein temporary issue aaya. Baraye meherbani thori der baad dobara try karein. 🙏"
                             send_whatsapp_text(tenant_id, from_number, save_msg, wa_token)
-                            save_user_session(from_number, tenant_id, session)
-                            return
+                            _save_turn_session()
+                            continue
                         else:
                             logger.info(f"User asked a question during visit flow instead of providing name: {msg_body}")
                             # Do not return here, let the normal LLM flow answer the question!
 
-                # Interactive Fast-Track
+                # Interactive Fast-Track (Exact button IDs checked BEFORE substring fallbacks)
                 if btn_id:
                     ai_reply = ""
-                    if "buy" in btn_id or "kharidni" in btn_id:
-                        session["purpose"] = "buy"
-                        # Clean slate for new search: clear old criteria, properties, and visit states
-                        for k in ["location", "budget", "property_type", "bhk", "size", "funnel_state", "state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
-                            session[k] = None
-                        session["sent_properties"] = []
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
-                        ai_reply = "Zabardast! 🎉 Karachi ke kis area mein property dekhna chahte hain? (jaise DHA, Clifton, Gulshan, Bahria Town, etc.) 📍"
-                    elif "rent" in btn_id:
-                        session["purpose"] = "rent"
-                        for k in ["location", "budget", "property_type", "bhk", "size", "funnel_state", "state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
-                            session[k] = None
-                        session["sent_properties"] = []
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
-                        ai_reply = "Theek hai! 👍 Karachi ke kis area mein rent ke liye dekhna hai? (jaise DHA, Clifton, Gulshan, etc.) 📍"
-                    elif "sell" in btn_id or "bechni" in btn_id:
-                        session["purpose"] = "sell"
-                        for k in ["location", "budget", "property_type", "bhk", "size", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
-                            session[k] = None
-                        session["sent_properties"] = []
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
-                        session["state"] = "ASKING_SELL_TYPE"
-                        ai_reply = "Aap kya bechna chahte hain? 🏡 (Ghar, Flat, Portion, Plot, Commercial?)"
-                    elif "change" in btn_id or "badlein" in btn_id:
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
-                        ai_reply = "Bilkul! Aap kya tabdeel karna chahte hain? 🔄 (Jaise: 'Budget 5 Crore' ya 'Location DHA')"
-                    elif btn_id == "confirm_old_name":
-                        # User chose to keep old name
+                    if btn_id == "confirm_old_name":
                         old_name = session.get("user_name", "")
                         session["funnel_state"] = None
                         session["pending_new_name"] = None
@@ -3375,7 +3823,6 @@ Respond in JSON format only:
                         ai_reply = f"Theek hai! Aapka naam *'{old_name}'* hi rahega. Koi aur madad chahiye? 😊"
 
                     elif btn_id == "confirm_new_name":
-                        # User chose new name — move to final confirmation
                         pending_name = session.get("pending_new_name", "")
                         session["funnel_state"] = "AWAITING_NAME_FINAL_CONFIRM"
                         confirm_msg = (
@@ -3388,18 +3835,17 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": confirm_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                     elif btn_id == "final_confirm_name":
-                        # Final confirmed — update session + sheet
                         pending_name = session.get("pending_new_name", "")
                         session["user_name"] = pending_name
                         session["funnel_state"] = None
                         session["pending_new_name"] = None
                         session["name_confirm_pending"] = False
                         session["name_last_changed"] = time.time()
-                        crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                        crm = get_crm(tenant_config.get("property_sheet_name", ""))
                         crm.update_lead_name(from_number, pending_name)
                         if session.get("purpose") == "sell":
                             crm.update_seller_lead_name(from_number, pending_name)
@@ -3409,7 +3855,6 @@ Respond in JSON format only:
                         )
 
                     elif btn_id == "cancel_name_change":
-                        # User cancelled name change — keep old name
                         old_name = session.get("user_name", "")
                         session["funnel_state"] = None
                         session["pending_new_name"] = None
@@ -3423,58 +3868,95 @@ Respond in JSON format only:
                         session["location_confirm_pending"] = False
                         session["pending_location"] = None
                         session["funnel_state"] = None
-                        # Check if confirmed location has sub-variants
+                        _clear_search_outcome_flags(session)
                         pending_lower = pending_loc.lower()
                         sub_info = LOCATION_SUB_VARIANTS.get(pending_lower)
                         if sub_info and not _location_already_specific(pending_lower, pending_lower):
                             session["sub_location_pending"] = True
                             session["sub_location_prompt"] = sub_info["prompt"]
                         msg_body = f"Mera location {pending_loc} confirm ho gaya hai. Ab aap mujhse agli requirement poochein."
-                        
+
                     elif btn_id == "loc_confirm_no":
                         session["location_confirm_pending"] = False
                         session["pending_location"] = None
                         session["funnel_state"] = None
+                        _clear_search_outcome_flags(session)
                         ai_reply = "Theek hai Janab, maazrat. Aap dobara bata dein ke aap kis area mein property dekhna chahte hain?"
 
-                    elif "confirm" in btn_id:
-                        session["search_confirmed"] = True
-                        if session.get("purpose") == "sell":
-                            logger.info(f"📝 Saving Seller Lead for session: {session}")
-                            save_seller_lead(session, tenant_config, from_number)
-                            name = session.get("user_name") or "Janab"
-                            ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aakse raabta karegi. Shukriya! 🤝"
-                        else:
-                            logger.info(f"🔍 Starting property search for session: {session}")
-                            execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
-                            ai_reply = ""
-                    elif "sasta" in btn_id:
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
-                        session["funnel_state"] = "AWAITING_NEW_BUDGET"
-                        budget_str = session.get("budget", "")
-                        ai_reply = f"Janab aapne apna budget {budget_str} bataya tha. Ab mujhe apna naya budget batayein taake main aapke liye nayi property dhoondun."
-                    elif "aur" in btn_id:
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
+                    elif btn_id == "btn_more_options" or "aur" in btn_id:
+                        _clear_search_outcome_flags(session)
                         msg = "Behtareen, aapko koi aur option dikha deta hu. Bas ek cheez confirm kar dein, aap inhi requirements par mazeed options dekhna chahte hain ya requirements change karni hain?"
                         send_whatsapp_buttons(tenant_id, from_number, msg, ["Inhi par dikhao ✅", "Change karni hain 🔄"], wa_token)
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
+
+                    elif "buy" in btn_id or "kharidni" in btn_id:
+                        session["purpose"] = "buy"
+                        # Clean slate for new search: clear old criteria, properties, and visit states
+                        for k in ["location", "budget", "budget_min", "property_type", "bhk", "size", "funnel_state", "state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
+                            session[k] = None
+                        session["budget_is_range"] = False
+                        session["sent_properties"] = []
+                        session["search_confirmed"] = False
+                        session["awaiting_confirmation"] = False
+                        ai_reply = "Zabardast! 🎉 Karachi ke kis area mein property dekhna chahte hain? (jaise DHA, Clifton, Gulshan, Bahria Town, etc.) 📍"
+                    elif "rent" in btn_id:
+                        session["purpose"] = "rent"
+                        for k in ["location", "budget", "budget_min", "property_type", "bhk", "size", "funnel_state", "state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
+                            session[k] = None
+                        session["budget_is_range"] = False
+                        session["sent_properties"] = []
+                        session["search_confirmed"] = False
+                        session["awaiting_confirmation"] = False
+                        ai_reply = "Theek hai! 👍 Karachi ke kis area mein rent ke liye dekhna hai? (jaise DHA, Clifton, Gulshan, etc.) 📍"
+                    elif "sell" in btn_id or "bechni" in btn_id:
+                        session["purpose"] = "sell"
+                        for k in ["location", "budget", "budget_min", "property_type", "bhk", "size", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
+                            session[k] = None
+                        session["budget_is_range"] = False
+                        session["sent_properties"] = []
+                        session["search_confirmed"] = False
+                        session["awaiting_confirmation"] = False
+                        session["state"] = "ASKING_SELL_TYPE"
+                        ai_reply = "Aap kya bechna chahte hain? 🏡 (Ghar, Flat, Portion, Plot, Commercial?)"
+                    elif "change" in btn_id or "badlein" in btn_id:
+                        _clear_search_outcome_flags(session)
+                        ai_reply = "Bilkul! Aap kya tabdeel karna chahte hain? 🔄 (Jaise: 'Budget 5 Crore' ya 'Location DHA')"
+                    elif "confirm" in btn_id:
+                        session["search_confirmed"] = True
+                        session["awaiting_confirmation"] = False
+                        if session.get("purpose") == "sell":
+                            logger.info(f"📝 Saving Seller Lead for {from_number} | keys={list(session.keys())}")
+                            ok = save_seller_lead(session, tenant_config, from_number)
+                            if ok:
+                                session["funnel_state"] = "COMPLETED"
+                                name = session.get("user_name") or "Janab"
+                                ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                            else:
+                                ai_reply = "Maazrat, aapki property details save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
+                        else:
+                            logger.info(f"🔍 Starting property search for {from_number} | loc={session.get('location')} | type={session.get('property_type')} | budget={session.get('budget')}")
+                            execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
+                            ai_reply = ""
+                    elif "sasta" in btn_id:
+                        _clear_search_outcome_flags(session)
+                        session["funnel_state"] = "AWAITING_NEW_BUDGET"
+                        raw_b = session.get("budget")
+                        budget_str = format_price_pk(raw_b) if raw_b else ""
+                        ai_reply = f"Janab aapne apna budget {budget_str} bataya tha. Ab mujhe apna naya budget batayein taake main aapke liye nayi property dhoondun."
                     elif "inhi" in btn_id:
-                        logger.info(f"🔍 Starting property search for session: {session} (Inhi par dikhao)")
+                        logger.info(f"🔍 Starting property search (Inhi par) for {from_number} | loc={session.get('location')}")
                         execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                         ai_reply = ""
                     elif "haan" in btn_id:
-                        logger.info(f"🔍 Sending recommended property for session: {session}")
+                        logger.info(f"🔍 Sending recommended property for {from_number} | loc={session.get('location')}")
                         execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist, is_recommendation=True)
                         ai_reply = ""
                     elif "badlo" in btn_id:
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
+                        _clear_search_outcome_flags(session)
                         ai_reply = "Bilkul! Aap kya tabdeel karna chahte hain? 🔄 (Jaise: 'Budget 5 Crore' ya 'Location DHA') ya kuch aur?"
                     elif btn_id.startswith("visit_") or "visit" in btn_id:
                         session["state"] = "SCHEDULING_VISIT"
@@ -3492,10 +3974,10 @@ Respond in JSON format only:
                         known_name = session.get("user_name")
                         if known_name and len(str(known_name).strip()) > 1 and str(known_name).strip().lower() not in ["customer", "janab", "user", "none"]:
                             prop_id = session.get("active_property") or "Unknown"
-                            crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                            crm = get_crm(tenant_config.get("property_sheet_name", ""))
                             b_val = session.get("budget")
-                            budget_str = f"Rs {b_val:,}" if isinstance(b_val, (int, float)) else str(b_val or "N/A")
-                            crm.upsert_buyer_lead(
+                            budget_str = f"Rs {format_price_pk(b_val)}" if b_val else "N/A"
+                            ok = crm.upsert_buyer_lead(
                                 phone=from_number,
                                 name=str(known_name).title(),
                                 location=session.get("location") or "N/A",
@@ -3505,8 +3987,11 @@ Respond in JSON format only:
                                 lead_status="Hot (Visit/Urgent)",
                                 details=f"Physical Visit Booked for Property {prop_id}"
                             )
-                            session["funnel_state"] = "COMPLETED"
-                            ai_reply = f"Zabardast {str(known_name).title()} Sahab! 🎉 Property ({prop_id}) ke visit ke liye aapki details hamare expert agent ko bhej di gayi hain. Hum jald hi aapse schedule confirm karne ke liye raabta karenge. Shukriya! 🤝"
+                            if ok:
+                                session["funnel_state"] = "COMPLETED"
+                                ai_reply = f"Zabardast {str(known_name).title()} Sahab! 🎉 Property ({prop_id}) ke visit ke liye aapki details hamare expert agent ko bhej di gayi hain. Hum jald hi aapse schedule confirm karne ke liye raabta karenge. Shukriya! 🤝"
+                            else:
+                                ai_reply = "Maazrat, visit request save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                         elif session.get("active_property"):
                             ai_reply = "Zabardast! Visit karne ke liye bas aap mujhe apna Pura Naam bata dein, main aapki details aage forward kar deta hu aur aapse jald raabta karenge. 📝"
                         elif len(session.get("sent_properties", [])) == 1:
@@ -3516,7 +4001,6 @@ Respond in JSON format only:
                             ai_reply = "Zabardast! Visit karne ke liye bas apna Pura Naam aur property ID ke aakhri 2 digits likh kar bhejein (ID property ke message ke aakhir mein likhi hoti hai). Main details forward kar dunga. 📝"
 
                     elif "resume_previous" in btn_id or "pichli" in btn_id:
-                        # User clicked "Pichli Property 🏡"
                         sent_props = session.get("sent_properties", [])
                         active_prop_id = session.get("active_property")
                         target_prop = None
@@ -3559,14 +4043,14 @@ Respond in JSON format only:
                             session["chat_history"] = chat_hist[-50:]
                             save_chat_history(from_number, tenant_id, "user", msg_body)
                             save_chat_history(from_number, tenant_id, "assistant", reply_msg)
-                            save_user_session(from_number, tenant_id, session)
-                            return
+                            _save_turn_session()
+                            continue
 
                         elif session.get("location"):
                             loc = session.get("location")
                             ptype = session.get("property_type") or "Property"
                             b_val = session.get("budget")
-                            b_str = f"Rs {b_val:,}" if isinstance(b_val, (int, float)) else str(b_val or "N/A")
+                            b_str = f"Rs {format_price_pk(b_val)}" if b_val else "N/A"
 
                             reply_msg = (
                                 f"Janab, aapki pichli search requirements yeh thi:\n\n"
@@ -3586,8 +4070,8 @@ Respond in JSON format only:
                             session["chat_history"] = chat_hist[-50:]
                             save_chat_history(from_number, tenant_id, "user", msg_body)
                             save_chat_history(from_number, tenant_id, "assistant", reply_msg)
-                            save_user_session(from_number, tenant_id, session)
-                            return
+                            _save_turn_session()
+                            continue
 
                         else:
                             reply_msg = "Janab, pichli koi saved property nahi mili. Aap nayi property search kar sakte hain ya Main Menu dekh sakte hain! 👇"
@@ -3601,12 +4085,10 @@ Respond in JSON format only:
                             session["chat_history"] = chat_hist[-50:]
                             save_chat_history(from_number, tenant_id, "user", msg_body)
                             save_chat_history(from_number, tenant_id, "assistant", reply_msg)
-                            save_user_session(from_number, tenant_id, session)
-                            return
+                            _save_turn_session()
+                            continue
 
                     elif "new_search" in btn_id or "nayi" in btn_id:
-                        # User clicked "Nayi Property 🔍"
-                        # Archive active search
                         if session.get("purpose") or session.get("location") or session.get("sent_properties"):
                             archived = {
                                 "purpose": session.get("purpose"),
@@ -3620,9 +4102,9 @@ Respond in JSON format only:
                             }
                             session.setdefault("archived_intents", []).append(archived)
 
-                        # Reset active search variables; PRESERVE user_name, archived_intents, chat_history
-                        for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
+                        for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "budget_min", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
                             session[key] = None
+                        session["budget_is_range"] = False
                         session["sent_properties"] = []
                         session["awaiting_confirmation"] = False
                         session["search_confirmed"] = False
@@ -3638,11 +4120,10 @@ Respond in JSON format only:
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", msg)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                     elif "menu" in btn_id or "main_menu" in btn_id:
-                        # Archive active search intent if it had criteria
                         if session.get("purpose") or session.get("location"):
                             archived = {
                                 "purpose": session.get("purpose"),
@@ -3655,9 +4136,9 @@ Respond in JSON format only:
                             }
                             session.setdefault("archived_intents", []).append(archived)
 
-                        # Reset only active search funnel variables; PRESERVE customer profile (user_name, sent_properties, chat_history, archived_intents)
-                        for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
+                        for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "budget_min", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
                             session[key] = None
+                        session["budget_is_range"] = False
                         session["awaiting_confirmation"] = False
                         session["search_confirmed"] = False
                         session["sub_location_pending"] = False
@@ -3667,8 +4148,8 @@ Respond in JSON format only:
                         welcome_prefix = f"Assalam o Alaikum {name} Sahab! 🙏" if (name and str(name).strip().lower() not in ["customer", "janab", "user", "none"]) else "Assalam o Alaikum! 🙏"
                         ai_reply = f"{welcome_prefix} Qorvx PK Bot mein khush amdeed. Main aapki property ke hawale se kaise madad kar sakta hoon? 👇"
                         send_whatsapp_buttons(tenant_id, from_number, ai_reply, ["Kharidni hai 🏠", "Rent pr leni hai 🏢", "Bechni hai 🤝"], wa_token)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                     
                     if ai_reply:
                         send_whatsapp_text(tenant_id, from_number, ai_reply, wa_token)
@@ -3678,9 +4159,9 @@ Respond in JSON format only:
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", ai_reply)
                     
-                    save_user_session(from_number, tenant_id, session)
+                    _save_turn_session()
                     if btn_id != "loc_confirm_yes":
-                        return
+                        continue
 
                 # Intent shifts and confirmations are now handled purely by LLM and Button IDs
 
@@ -3730,8 +4211,8 @@ Respond in JSON format only:
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", reply_msg)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                 # Text trigger for "Nayi Property"
                 if any(kw in text_low for kw in ["nayi property", "naya search", "nayee property", "kuch naya dekhna"]):
@@ -3748,8 +4229,9 @@ Respond in JSON format only:
                         }
                         session.setdefault("archived_intents", []).append(archived)
 
-                    for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location"]:
+                    for key in ["purpose", "property_type", "bhk", "size", "location", "budget", "budget_min", "state", "funnel_state", "active_property", "sub_location", "sub_location_pending", "sub_location_prompt", "pending_location", "recommended_property"]:
                         session[key] = None
+                    session["budget_is_range"] = False
                     session["sent_properties"] = []
                     session["awaiting_confirmation"] = False
                     session["search_confirmed"] = False
@@ -3765,10 +4247,20 @@ Respond in JSON format only:
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
                     save_chat_history(from_number, tenant_id, "assistant", msg)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
-                # Trigger recommendation send via free text / voice note ("bhejo", "dikhao", "haan", "bhej do", etc.)
+                # Trigger recommendation/search confirmation ONLY on short explicit phrases with NO new search criteria
+                msg_tokens = re.findall(r'[\w\u0600-\u06FF\u0900-\u097F]+', text_low)
+                has_new_criteria = any([
+                    extract_location(msg_body, ""),
+                    parse_budget_info(msg_body),
+                    extract_property_type(msg_body),
+                    extract_purpose(msg_body),
+                    extract_bhk(msg_body, session.get("property_type"), ""),
+                    extract_size(msg_body),
+                ])
+
                 rec_confirm_words = [
                     "bhejo", "beijo", "dikhao", "bhej do", "dikha do", "send", "show", "haan", "han",
                     "bhejiye", "bhejo mujhe", "wo dikhao", "wo bhejo", "yes", "theek hai bhejo",
@@ -3776,29 +4268,42 @@ Respond in JSON format only:
                     "بھیجو", "دکھاؤ", "ہاں", "بھیج دو", "دکھا دو", "بھیجیں", "بھیجو مجھے",
                     "भेजो", "दिखाओ", "हाँ", "भेज दो", "दिखा दो", "दिखाइए", "भेजिए"
                 ]
-                if session.get("recommended_property") and any(w in text_low for w in rec_confirm_words):
+                if (
+                    session.get("recommended_property")
+                    and len(msg_tokens) <= 4
+                    and not has_new_criteria
+                    and any(re.search(rf'(?<!\w){re.escape(w)}(?!\w)', text_low) for w in rec_confirm_words)
+                ):
                     logger.info(f"🔍 User confirmed recommendation via text/voice: '{msg_body}'")
                     execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist, is_recommendation=True)
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
-                # User confirms search criteria via free text / voice note
                 search_confirm_words = [
                     "confirm", "haan", "han", "yes", "theek hai", "thik hai", "ok", "thek hai",
                     "bhejo", "dikhao", "bhej do", "dikha do", "send", "shuru karo", "search karo",
                     "کنفرم", "ہاں", "ٹھیک ہے", "بھیجو", "دکھاؤ", "شروع کرو", "صحیح ہے",
                     "कन्फर्म", "हाँ", "ठीक है", "भेजो", "दिखाओ", "सर्च करो"
                 ]
-                if session.get("awaiting_confirmation") and any(w in text_low.split() or text_low == w for w in search_confirm_words):
+                if (
+                    session.get("awaiting_confirmation")
+                    and len(msg_tokens) <= 4
+                    and not has_new_criteria
+                    and any(re.search(rf'(?<!\w){re.escape(w)}(?!\w)', text_low) for w in search_confirm_words)
+                ):
                     logger.info(f"🔍 User confirmed search details via text/voice: '{msg_body}'")
                     session["search_confirmed"] = True
                     session["awaiting_confirmation"] = False
                     if session.get("purpose") == "sell":
-                        save_seller_lead(session, tenant_config, from_number)
-                        name = session.get("user_name") or "Janab"
-                        ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                        ok = save_seller_lead(session, tenant_config, from_number)
+                        if ok:
+                            session["funnel_state"] = "COMPLETED"
+                            name = session.get("user_name") or "Janab"
+                            ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                        else:
+                            ai_reply = "Maazrat, aapki property details save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                         send_whatsapp_text(tenant_id, from_number, ai_reply, wa_token)
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": ai_reply})
@@ -3806,12 +4311,20 @@ Respond in JSON format only:
                         execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
-                # Visit intent detection from free text (before LLM call)
-                visit_keywords = ["visit", "dekhna", "dekho", "dikhao ghar", "ghr visit", "property visit", "visit krna", "visit karna", "milna hai", "dekhnay", "ghar dekhna"]
-                if any(kw in msg_body.lower() for kw in visit_keywords) and session.get("sent_properties"):
+                # Visit intent detection ONLY on explicit visit requests (no generic 'dekhna'/'dekho')
+                visit_keywords = [
+                    "visit", "property visit", "ghar visit", "ghr visit",
+                    "visit krna", "visit karna", "visit schedule", "schedule visit",
+                    "milna hai", "site visit"
+                ]
+                if (
+                    any(re.search(rf'(?<!\w){re.escape(kw)}(?!\w)', text_low) for kw in visit_keywords)
+                    and session.get("sent_properties")
+                    and not any(w in text_low for w in ["aur", "doosra", "dusra", "aur dikhao"])
+                ):
                     sent_props = session.get("sent_properties", [])
                     session["state"] = "SCHEDULING_VISIT"
                     session["funnel_state"] = "AWAITING_VISIT_INFO"
@@ -3822,10 +4335,10 @@ Respond in JSON format only:
                     known_name = session.get("user_name")
                     if known_name and len(str(known_name).strip()) > 1 and str(known_name).strip().lower() not in ["customer", "janab", "user", "none"]:
                         prop_id = session.get("active_property") or (sent_props[0].get("ID") if sent_props else "Unknown")
-                        crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                        crm = get_crm(tenant_config.get("property_sheet_name", ""))
                         b_val = session.get("budget")
-                        budget_str = f"Rs {b_val:,}" if isinstance(b_val, (int, float)) else str(b_val or "N/A")
-                        crm.upsert_buyer_lead(
+                        budget_str = f"Rs {format_price_pk(b_val)}" if b_val else "N/A"
+                        ok = crm.upsert_buyer_lead(
                             phone=from_number,
                             name=str(known_name).title(),
                             location=session.get("location") or "N/A",
@@ -3835,8 +4348,11 @@ Respond in JSON format only:
                             lead_status="Hot (Visit/Urgent)",
                             details=f"Physical Visit Booked for Property {prop_id}"
                         )
-                        session["funnel_state"] = "COMPLETED"
-                        ai_reply = f"Zabardast {str(known_name).title()} Sahab! 🎉 Property ({prop_id}) ke visit ke liye aapki details hamare expert agent ko bhej di gayi hain. Hum jald hi aapse schedule confirm karne ke liye raabta karenge. Shukriya! 🤝"
+                        if ok:
+                            session["funnel_state"] = "COMPLETED"
+                            ai_reply = f"Zabardast {str(known_name).title()} Sahab! 🎉 Property ({prop_id}) ke visit ke liye aapki details hamare expert agent ko bhej di gayi hain. Hum jald hi aapse schedule confirm karne ke liye raabta karenge. Shukriya! 🤝"
+                        else:
+                            ai_reply = "Maazrat, visit request save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                     elif session.get("active_property"):
                         ai_reply = f"Zabardast! Aap {session['active_property']} property visit karna chahte hain. Bas apna Pura Naam bata dein, main aapki details aage forward kar deta hu aur humari team jald aapse raabta karegi. 📝"
                     elif len(sent_props) == 1:
@@ -3851,19 +4367,17 @@ Respond in JSON format only:
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
                     save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
                 # ─── AWAITING_NAME_CONFIRMATION handler ──────────────────────────
                 if session.get("funnel_state") == "AWAITING_NAME_CONFIRMATION":
                     old_name = session.get("user_name", "")
                     pending_name = session.get("pending_new_name", "")
                     text_lower = msg_body.lower()
-                    # Try to detect text replies like "pehla", "naya", "dusra", "pehle wala"
                     chose_old = any(w in text_lower for w in ["pehla", "pehle", "pehli", "purana", "old", "pehla wala"])
                     chose_new = any(w in text_lower for w in ["naya", "naye", "dusra", "doosra", "new", "second", "naya wala"])
                     if chose_old and not chose_new:
-                        # User wants to keep old name
                         session["funnel_state"] = None
                         session["pending_new_name"] = None
                         session["name_confirm_pending"] = False
@@ -3873,10 +4387,9 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": keep_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                     elif chose_new and not chose_old:
-                        # User wants new name — move to final confirmation
                         session["funnel_state"] = "AWAITING_NAME_FINAL_CONFIRM"
                         confirm_msg = (f"Pakka confirm kar rahe hain ke aapka naam *'{pending_name}'* hai? "
                                        f"✅\n\n🔒 _Note: Security ki wajah se confirm hone ke baad naam tabdeel nahi ho sakta._")
@@ -3886,10 +4399,9 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": confirm_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                     else:
-                        # Ambiguous — re-ask with buttons
                         reask_msg = f"Janab, please ek option chunein: aapka pehla naam *'{old_name}'* ya naya naam *'{pending_name}'*? 🤔"
                         send_whatsapp_buttons(tenant_id, from_number, reask_msg,
                                               [{"id": "confirm_old_name", "title": f"Pehla: {old_name[:15]}"},
@@ -3897,12 +4409,11 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": reask_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
 
                 # ─── AWAITING_NAME_FINAL_CONFIRM handler ─────────────────────────
                 if session.get("funnel_state") == "AWAITING_NAME_FINAL_CONFIRM":
-                    # Only reach here if user typed instead of pressing button
                     text_lower = msg_body.lower()
                     if any(w in text_lower for w in ["haan", "han", "yes", "confirm", "ji", "okay", "ok", "bilkul"]):
                         pending_name = session.get("pending_new_name", "")
@@ -3912,8 +4423,7 @@ Respond in JSON format only:
                         session["pending_new_name"] = None
                         session["name_confirm_pending"] = False
                         session["name_last_changed"] = time.time()
-                        # Update sheet
-                        crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                        crm = get_crm(tenant_config.get("property_sheet_name", ""))
                         crm.update_lead_name(from_number, pending_name)
                         if session.get("purpose") == "sell":
                             crm.update_seller_lead_name(from_number, pending_name)
@@ -3923,8 +4433,8 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": done_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                     else:
                         session["funnel_state"] = None
                         session["pending_new_name"] = None
@@ -3935,8 +4445,8 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": cancel_msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                 # ─────────────────────────────────────────────────────────────────
 
                 # NLP Extraction — also strip profanity from typed text
@@ -3950,8 +4460,8 @@ Respond in JSON format only:
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
                     save_chat_history(from_number, tenant_id, "assistant", warning_msg)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
                 if msg_body_clean:
                     msg_body = msg_body_clean
@@ -3962,6 +4472,8 @@ Respond in JSON format only:
 
                 purpose_nlp = extract_purpose(msg_body)
                 if purpose_nlp:
+                    if session.get("purpose") and session.get("purpose") != purpose_nlp:
+                        _clear_search_outcome_flags(session)
                     session["purpose"] = purpose_nlp
                     nlp_locked["purpose"] = True
 
@@ -3972,29 +4484,38 @@ Respond in JSON format only:
                             session["bhk"] = None
                         else:
                             session["size"] = None
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
+                        _clear_search_outcome_flags(session)
                     session["property_type"] = ptype_nlp
                     nlp_locked["property_type"] = True
 
                 bhk = extract_bhk(msg_body, session.get("property_type"), last_ai)
                 if bhk:
+                    if session.get("bhk") and str(session.get("bhk")) != str(bhk):
+                        _clear_search_outcome_flags(session)
                     session["bhk"] = bhk
                     nlp_locked["bhk"] = True
 
                 size = extract_size(msg_body)
                 if size:
+                    if session.get("size") and str(session.get("size")) != str(size):
+                        _clear_search_outcome_flags(session)
                     session["size"] = size
                     nlp_locked["size"] = True
 
                 budget_info = parse_budget_info(msg_body)
                 if budget_info:
-                    session["budget"] = budget_info["amount"]
-                    session["budget_min"] = budget_info["min"]
-                    session["budget_is_range"] = budget_info["is_range"]
+                    if (
+                        session.get("budget") != budget_info["amount"]
+                        or session.get("budget_min") != (budget_info["min"] if budget_info["is_range"] else None)
+                        or bool(session.get("budget_is_range")) != bool(budget_info["is_range"])
+                    ):
+                        _clear_search_outcome_flags(session)
+                    _apply_budget_info(session, budget_info)
                     nlp_locked["budget"] = True
 
-                loc = extract_location(msg_body, last_ai)
+                loc = None if sub_location_just_resolved else extract_location(msg_body, last_ai)
+                if loc and session.get("location") and re.match(r'^(phase|block|sector|precinct|no\.?)\b', loc.lower()):
+                    loc = extract_location(f"{session['location']} {msg_body}", last_ai) or session["location"]
                 if loc and loc != session.get("location") and not session.get("location_confirm_pending") and not btn_id:
                     loc_parent, loc_subs = _parse_location_query(loc.lower())
                     loc_check_key = loc_parent or loc.lower()
@@ -4004,7 +4525,8 @@ Respond in JSON format only:
                     )
 
                     if is_known_valid:
-                        # ✅ Known valid Karachi area → accept directly, no confirmation needed
+                        if session.get("location"):
+                            _clear_search_outcome_flags(session)
                         session["location"] = loc
                         nlp_locked["location"] = True
 
@@ -4023,11 +4545,11 @@ Respond in JSON format only:
                                 session["sub_location_prompt"] = None
                                 if sub_info and _location_already_specific(msg_body.lower(), loc_check_key):
                                     specific = _get_specific_sublocation(msg_body.lower(), loc_check_key)
-                                    if specific:
+                                    if specific and not re.search(r'\b(?:block|phase|sector|precinct|no\.?)\s+[a-z0-9]+', loc.lower()):
                                         session["location"] = specific
                                         logger.info(f"📍 Specific sub-location detected: '{specific}'")
                     else:
-                        # ❓ Unknown/suspicious location → ask for confirmation
+                        _clear_search_outcome_flags(session)
                         session["pending_location"] = loc
                         session["location_confirm_pending"] = True
                         session["funnel_state"] = "AWAITING_LOC_CONFIRM"
@@ -4039,8 +4561,8 @@ Respond in JSON format only:
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": msg})
                         session["chat_history"] = chat_hist[-50:]
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                 elif loc:
                     session["location"] = loc
                     nlp_locked["location"] = True
@@ -4053,7 +4575,6 @@ Respond in JSON format only:
 
                 # Fast-Track Confirmation Gate: When location, type, budget (& purpose) are ALL collected
                 # and user has not yet seen properties or asked to change/handoff, go straight to Confirmation
-                # buttons (never repeat already-answered questions or invite LLM hallucinations).
                 skip_fast_confirm_kws = [
                     "agent", "call", "baat kar", "milna", "office", "handoff",
                     "cancel", "change", "tabdeel", "badal", "shukriya", "thanks", "allah hafiz", "bye"
@@ -4077,8 +4598,8 @@ Respond in JSON format only:
                     session["chat_history"] = chat_hist[-50:]
                     save_chat_history(from_number, tenant_id, "user", msg_body)
                     save_chat_history(from_number, tenant_id, "assistant", conf_msg)
-                    save_user_session(from_number, tenant_id, session)
-                    return
+                    _save_turn_session()
+                    continue
 
                 # =================================================================
                 # IRON DOME: Backend-Level Jailbreak & Off-Topic Filter
@@ -4118,7 +4639,7 @@ Respond in JSON format only:
                     chat_hist.append({"role": "user", "content": msg_body})
                     chat_hist.append({"role": "assistant", "content": refusal})
                     session["chat_history"] = chat_hist[-50:]
-                    save_user_session(from_number, tenant_id, session)
+                    _save_turn_session()
                     logger.info(f"🛡️ IRON DOME blocked off-topic/jailbreak from {from_number}: '{msg_body[:60]}'")
                     continue
                 # =================================================================
@@ -4131,7 +4652,23 @@ Respond in JSON format only:
                             active_prop_data = p
                             break
 
-                sys_add = f"\n\nCURRENT SESSION STATE: {json.dumps(session)}"
+                compact_state = {
+                    "purpose": session.get("purpose"),
+                    "property_type": session.get("property_type"),
+                    "bhk": session.get("bhk"),
+                    "size": session.get("size"),
+                    "location": session.get("location"),
+                    "budget": session.get("budget"),
+                    "budget_min": session.get("budget_min"),
+                    "budget_is_range": session.get("budget_is_range"),
+                    "user_name": session.get("user_name"),
+                    "funnel_state": session.get("funnel_state"),
+                    "active_property": session.get("active_property"),
+                    "sub_location_pending": session.get("sub_location_pending"),
+                    "sub_location_prompt": session.get("sub_location_prompt"),
+                    "sent_property_ids": [str(sp.get("ID", "")) for sp in (session.get("sent_properties") or [])[-10:] if sp.get("ID")],
+                }
+                sys_add = f"\n\nCURRENT SESSION STATE: {json.dumps(compact_state)}"
                 if active_prop_data:
                     sys_add += f"\n\nACTIVE PROPERTY DETAILS (Answer based on this): {json.dumps(active_prop_data)}"
                 elif len(session.get("sent_properties", [])) > 1:
@@ -4184,7 +4721,7 @@ Respond in JSON format only:
                                     session["chat_history"] = chat_hist[-50:]
                                     save_chat_history(from_number, tenant_id, "user", msg_body)
                                     save_chat_history(from_number, tenant_id, "assistant", lock_msg)
-                                    save_user_session(from_number, tenant_id, session)
+                                    _save_turn_session()
                                     continue
                                 else:
                                     # Name changed — trigger confirmation flow
@@ -4207,7 +4744,7 @@ Respond in JSON format only:
                                     session["chat_history"] = chat_hist[-50:]
                                     save_chat_history(from_number, tenant_id, "user", msg_body)
                                     save_chat_history(from_number, tenant_id, "assistant", ask_msg)
-                                    save_user_session(from_number, tenant_id, session)
+                                    _save_turn_session()
                                     continue  # Skip rest of LLM processing for this message
                             else:
                                 pass # Ignore the new name from LLM, no explicit intent
@@ -4223,9 +4760,13 @@ Respond in JSON format only:
                     b_info_post = parse_budget_info(msg_body)
                     if b_info_post:
                         parsed["budget"] = b_info_post["amount"]
-                        session["budget"] = b_info_post["amount"]
-                        session["budget_min"] = b_info_post["min"]
-                        session["budget_is_range"] = b_info_post["is_range"]
+                        if (
+                            session.get("budget") != b_info_post["amount"]
+                            or session.get("budget_min") != (b_info_post["min"] if b_info_post["is_range"] else None)
+                            or bool(session.get("budget_is_range")) != bool(b_info_post["is_range"])
+                        ):
+                            _clear_search_outcome_flags(session)
+                        _apply_budget_info(session, b_info_post)
                         nlp_locked["budget"] = True
                     elif parsed.get("budget") is not None and not session.get("budget"):
                         budget_hints = ["budget", "crore", "lakh", "karor", "lac", "cr", "k", "rupay", "rupee", "pkr", "بجٹ", "کروڑ", "لاکھ", "روپے", "करोड़", "करोर", "लाख", "बज़ेट"]
@@ -4240,6 +4781,25 @@ Respond in JSON format only:
                                 loc_parent_llm, _ = _parse_location_query(str(parsed[k]).lower())
                                 if loc_parent_llm and any(c in loc_parent_llm for c in NON_KARACHI_CITIES):
                                     continue
+                            if k == "budget":
+                                if isinstance(parsed[k], str):
+                                    llm_b = parse_budget_info(parsed[k])
+                                    if llm_b:
+                                        if (
+                                            session.get("budget") != llm_b["amount"]
+                                            or session.get("budget_min") != (llm_b["min"] if llm_b["is_range"] else None)
+                                            or bool(session.get("budget_is_range")) != bool(llm_b["is_range"])
+                                        ):
+                                            _clear_search_outcome_flags(session)
+                                        _apply_budget_info(session, llm_b)
+                                        continue
+                                if str(parsed[k]) != str(session.get("budget")):
+                                    session["budget_min"] = None
+                                    session["budget_is_range"] = False
+                                    _clear_search_outcome_flags(session)
+                            elif k in ("location", "purpose", "property_type", "bhk", "size"):
+                                if session.get(k) is not None and str(session.get(k)) != str(parsed[k]):
+                                    _clear_search_outcome_flags(session)
                             session[k] = parsed[k]
 
                     # Guard: A user can NEVER be in visit flow if no properties have been sent yet
@@ -4252,27 +4812,29 @@ Respond in JSON format only:
                             session["bhk"] = None
                         else:
                             session["size"] = None
-                        session["search_confirmed"] = False
-                        session["awaiting_confirmation"] = False
+                        _clear_search_outcome_flags(session)
                         
                     if parsed.get("intent") == "handoff":
                         ai_reply = parsed.get("reply_text") or "Janab, main aapki chat apne senior agent ko assign kar raha hoon, woh abhi aapse raabta karenge."
+                        ai_reply = _enforce_roman_urdu_reply(
+                            ai_reply, is_explicit_english,
+                            "Janab, main aapki chat apne senior agent ko assign kar raha hoon, woh abhi aapse raabta karenge."
+                        )
                         send_whatsapp_text(tenant_id, from_number, ai_reply, wa_token)
                         
                         # CRM Push: Update Lead in Google Sheet to Hot (Visit/Urgent)
                         try:
-                            crm = GoogleSheetCRM(tenant_config.get("property_sheet_name", ""))
+                            crm = get_crm(tenant_config.get("property_sheet_name", ""))
                             user_name = session.get("user_name") or "Janab"
                             active_prop = session.get("active_property")
                             if not active_prop and session.get("sent_properties"):
                                 active_prop = session["sent_properties"][0].get("ID")
                             
                             b_val = session.get("budget")
-                            budget_str = f"Rs {b_val:,}" if isinstance(b_val, (int, float)) else str(b_val or "N/A")
+                            budget_str = f"Rs {format_price_pk(b_val)}" if b_val else "N/A"
                             req_summary = f"{session.get('purpose', '')} {session.get('property_type', '')} in {session.get('location', '')} (Budget: {budget_str})".strip()
                             
-                            # 1. Update main Leads sheet to Hot (Visit/Urgent)
-                            crm.upsert_buyer_lead(
+                            ok_hot = crm.upsert_buyer_lead(
                                 phone=from_number,
                                 name=user_name,
                                 location=session.get("location") or "N/A",
@@ -4282,7 +4844,6 @@ Respond in JSON format only:
                                 lead_status="Hot (Visit/Urgent)",
                                 details=f"Urgent Handoff: {msg_body}"
                             )
-                            # 2. Also append to Urgent_Leads sheet if available
                             crm.append_urgent_lead(
                                 phone=from_number,
                                 name=user_name,
@@ -4290,7 +4851,10 @@ Respond in JSON format only:
                                 reason=msg_body,
                                 details=req_summary
                             )
-                            logger.info(f"🚨 Urgent Lead successfully pushed to CRM for {from_number}")
+                            if ok_hot:
+                                logger.info(f"🚨 Urgent Lead successfully pushed to CRM for {from_number}")
+                            else:
+                                logger.error(f"⚠️ Urgent Hot lead upsert returned False for {from_number}")
                         except Exception as crm_err:
                             logger.error(f"Failed to push urgent lead to CRM: {crm_err}")
 
@@ -4299,28 +4863,36 @@ Respond in JSON format only:
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                        save_user_session(from_number, tenant_id, session)
-                        return  # Halt execution
+                        _save_turn_session()
+                        continue
 
                     elif parsed.get("intent") == "goodbye":
                         ai_reply = parsed.get("reply_text") or "Khush rahein Janab! Kisi bhi waqt mazeed maloomat ke liye humein message karein."
+                        ai_reply = _enforce_roman_urdu_reply(
+                            ai_reply, is_explicit_english,
+                            "Khush rahein Janab! Kisi bhi waqt mazeed maloomat ke liye humein message karein."
+                        )
                         send_whatsapp_text(tenant_id, from_number, ai_reply, wa_token)
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": ai_reply})
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                        save_user_session(from_number, tenant_id, session)
-                        return  # Halt execution
+                        _save_turn_session()
+                        continue
 
                     if parsed.get("intent") == "confirm_change" and session.get("awaiting_confirmation"):
                         session["search_confirmed"] = True
                         if session.get("purpose") == "sell":
-                            save_seller_lead(session, tenant_config, from_number)
-                            name = session.get("user_name") or "Janab"
-                            ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                            ok = save_seller_lead(session, tenant_config, from_number)
+                            if ok:
+                                session["funnel_state"] = "COMPLETED"
+                                name = session.get("user_name") or "Janab"
+                                ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                            else:
+                                ai_reply = "Maazrat, aapki property details save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                         else:
-                            logger.info(f"🔍 Starting property search for session: {session}")
+                            logger.info(f"🔍 Starting property search (confirm_change) for {from_number} | loc={session.get('location')}")
                             execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                             ai_reply = ""
                         session["awaiting_confirmation"] = False
@@ -4328,12 +4900,15 @@ Respond in JSON format only:
                         if session.get("awaiting_confirmation") or session.get("search_confirmed"):
                             session["search_confirmed"] = True
                             if session.get("purpose") == "sell":
-                                save_seller_lead(session, tenant_config, from_number)
-                                name = session.get("user_name") or "Janab"
-                                ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                                ok = save_seller_lead(session, tenant_config, from_number)
+                                if ok:
+                                    session["funnel_state"] = "COMPLETED"
+                                    name = session.get("user_name") or "Janab"
+                                    ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                                else:
+                                    ai_reply = "Maazrat, aapki property details save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                             else:
-                                logger.info(f"🔍 Starting property search for session: {session} (LLM intent: search)")
-                                # Never send LLM reply_text when executing search (prevents fake/conflicting double replies)
+                                logger.info(f"🔍 Starting property search (LLM intent: search) for {from_number} | loc={session.get('location')}")
                                 execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                                 ai_reply = ""
                             session["awaiting_confirmation"] = False
@@ -4349,10 +4924,9 @@ Respond in JSON format only:
                             session["chat_history"] = chat_hist[-50:]
                             save_chat_history(from_number, tenant_id, "user", msg_body)
                             save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                            save_user_session(from_number, tenant_id, session)
-                            return
+                            _save_turn_session()
+                            continue
                     else:
-                        # Auto-trigger Confirmation/Search if LLM filled remaining fields and info is now complete
                         if (
                             all([session.get("purpose"), session.get("location"), session.get("property_type"), session.get("budget")])
                             and not session.get("sent_properties")
@@ -4363,9 +4937,13 @@ Respond in JSON format only:
                                 session["search_confirmed"] = True
                                 session["awaiting_confirmation"] = False
                                 if session.get("purpose") == "sell":
-                                    save_seller_lead(session, tenant_config, from_number)
-                                    name = session.get("user_name") or "Janab"
-                                    ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                                    ok = save_seller_lead(session, tenant_config, from_number)
+                                    if ok:
+                                        session["funnel_state"] = "COMPLETED"
+                                        name = session.get("user_name") or "Janab"
+                                        ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                                    else:
+                                        ai_reply = "Maazrat, aapki property details save karne mein temporary issue aaya. Baraye meharbani thori der baad dobara try karein. 🙏"
                                 else:
                                     execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                                     ai_reply = ""
@@ -4380,8 +4958,8 @@ Respond in JSON format only:
                                 session["chat_history"] = chat_hist[-50:]
                                 save_chat_history(from_number, tenant_id, "user", msg_body)
                                 save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                                save_user_session(from_number, tenant_id, session)
-                                return
+                                _save_turn_session()
+                                continue
                         else:
                             ai_reply = parsed.get("reply_text", llm_res)
                 except Exception as parse_err:
@@ -4411,14 +4989,12 @@ Respond in JSON format only:
                         session["chat_history"] = chat_hist[-50:]
                         save_chat_history(from_number, tenant_id, "user", msg_body)
                         save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                        save_user_session(from_number, tenant_id, session)
-                        return
+                        _save_turn_session()
+                        continue
                     ai_reply = _build_next_question_fallback(session)
 
-                # Guard against Devanagari or voice-induced Arabic script leaks
-                if ai_reply and ((msg_type == "audio" and re.search(r'[\u0600-\u06FF\u0900-\u097F]', ai_reply)) or re.search(r'[\u0900-\u097F]', ai_reply)):
-                    logger.warning(f"🔒 Language Lock caught non-Roman script reply for {from_number} — switching to deterministic Roman Urdu.")
-                    ai_reply = _build_next_question_fallback(session)
+                # Guard against Urdu Arabic script or Devanagari whenever user did not explicitly type English
+                ai_reply = _enforce_roman_urdu_reply(ai_reply, is_explicit_english, _build_next_question_fallback(session))
                 
                 # =================================================================
                 # PLAN C: Post-LLM Output Validator
@@ -4471,7 +5047,7 @@ Respond in JSON format only:
                 save_chat_history(from_number, tenant_id, "user", msg_body)
                 if ai_reply:
                     save_chat_history(from_number, tenant_id, "assistant", ai_reply)
-                save_user_session(from_number, tenant_id, session)
+                _save_turn_session()
                 
                 logger.info(f"📤 Sending reply to {from_number}: {ai_reply[:80]}...")
                 if ai_reply:
@@ -4486,6 +5062,9 @@ Respond in JSON format only:
                     send_whatsapp_text(tenant_id, msg.get('from', ''), "Maazrat! System mein thori si problem aa gayi. Dobara message bhejein.", wa_token)
                 except:
                     logger.error("💀 Even fallback reply failed!")
+              finally:
+                if lock_acquired and lock_key:
+                    rate_limiter.delete_key(lock_key)
 
 if __name__ == "__main__":
     import uvicorn
