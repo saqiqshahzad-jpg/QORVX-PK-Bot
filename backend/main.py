@@ -72,7 +72,7 @@ def get_tenant_config(tenant_id: str):
     try:
         url = f"{SUPABASE_URL}/rest/v1/vencode_tenants?tenant_id=eq.{tenant_id}&select=*"
         res = requests.get(url, headers=get_supabase_headers(), timeout=10)
-        logger.info(f"🔍 Supabase fetch status: {res.status_code} | response: {res.text}")
+        logger.info(f"🔍 Supabase tenant fetch status: {res.status_code} | tenant_id={tenant_id}")
         if res.status_code == 200 and res.json():
             return res.json()[0]
     except Exception as e:
@@ -217,12 +217,130 @@ def download_audio_and_transcribe(audio_id: str, token: str):
             transcription = groq_client.audio.transcriptions.create(
                 file=(f"{audio_id}.ogg", media_res.content),
                 model="whisper-large-v3",
-                prompt="The audio is in Urdu or English regarding real estate. If it is just background noise, silence, or unintelligible, do not hallucinate, just return empty text."
+                prompt="Karachi real estate Urdu: Gulshan-e-Iqbal, Gulzar-e-Hijri, Punjabi Saudagaran, DHA, Bahria Town, Clifton, Block, Bungalow, Portion, Flat, Crore, Lakh"
             )
             return transcription.text
     except Exception as e:
         logger.error(f"Audio processing failed: {e}")
     return None
+
+# =========================================================================================
+# LANGUAGE LOCK, VOICE NORMALIZATION & ANTI-HALLUCINATION HELPERS
+# =========================================================================================
+_VOICE_DEVANAGARI_REWRITES = [
+    (r'गुलशन[\s-]*ए[\s-]*इकबाल|गुलशन', 'Gulshan-e-Iqbal'),
+    (r'गुलज़ार[\s-]*ए[\s-]*हिजरी|गुलजार[\s-]*ए[\s-]*हिजरी', 'Gulzar-e-Hijri'),
+    (r'पंजाबी[\s-]*सौदागरान|पंजाबी[\s-]*सौदागर', 'Punjabi Saudagaran'),
+    (r'बहरिया[\s-]*टाउन', 'Bahria Town'),
+    (r'क्लिफ्टन', 'Clifton'),
+    (r'डिफेंस', 'Defence'),
+    (r'बंगला', 'Bungalow'),
+    (r'पोर्शन', 'Portion'),
+    (r'फ्लैट', 'Flat'),
+    (r'प्लॉट', 'Plot'),
+    (r'ब्लॉक', 'Block'),
+    (r'फेज|फेज़', 'Phase'),
+    (r'कमरे|कमरों', 'rooms'),
+    (r'करोड़|करोर', 'Crore'),
+    (r'लाख', 'Lakh'),
+    (r'हज़ार|हजार', 'Hazar'),
+    (r'खरीदना', 'kharidna'),
+    (r'बेचना', 'bechna'),
+    (r'किराए|किराया', 'rent'),
+    (r'चाहिए', 'chahiye'),
+    (r'बताओ|बता दो', 'bata do'),
+    (r'दिखाओ', 'dikhao'),
+    (r'भेजो', 'bhejo'),
+    (r'या', 'ya'),
+    (r'से', 'se'),
+    (r'में', 'mein'),
+]
+
+
+def _normalize_voice_transcript(text: str) -> str:
+    """Normalize Whisper phonetic artifacts and accidental Devanagari real-estate terms."""
+    if not text:
+        return ""
+    out = re.sub(r'\b(beijo|bejo|biju)\b', 'bhejo', text, flags=re.IGNORECASE)
+    out = re.sub(r'\b(swar)\b', 'sir', out, flags=re.IGNORECASE)
+    out = re.sub(r'\bpunjabi\s+saudagar\b', 'Punjabi Saudagaran', out, flags=re.IGNORECASE)
+    out = re.sub(r'\bgulzar[\s-]+e[\s-]+hijri\b', 'Gulzar-e-Hijri', out, flags=re.IGNORECASE)
+    for pat, repl in _VOICE_DEVANAGARI_REWRITES:
+        out = re.sub(pat, repl, out)
+    return re.sub(r'\s+', ' ', out).strip()
+
+
+_ROMAN_URDU_MARKERS = {
+    "chahiye", "chahe", "ghar", "makan", "makaan", "kharidna", "kharidni", "khareedna",
+    "bechna", "bechni", "lena", "leni", "mujhe", "mera", "meri", "mere", "aap", "ap",
+    "hai", "hain", "ho", "karo", "kardo", "bhejo", "dikhao", "dikha", "crore", "karor",
+    "lakh", "hazar", "kamre", "kamray", "kamron", "ya", "mein", "main", "ke", "ka", "ki",
+    "ko", "bhai", "janab", "salam", "assalam", "aoa", "shukriya", "nahi", "haan", "han",
+    "bata", "batao", "batayein", "se", "pe", "par", "wala", "wali", "kitne", "kya",
+    "konsa", "konsi", "kidhar", "kahan", "abhi", "jaldi", "kiraye", "kiraya"
+}
+
+_ENGLISH_PROSE_MARKERS = [
+    "i want", "i need", "looking for", "show me", "please", "what is", "available in",
+    "budget is", "bedrooms in", "house in", "apartment in", "flat in", "buy a", "rent a",
+    "tell me", "send me", "options in", "around", "under "
+]
+
+
+def _is_explicit_english_text(text: str, msg_type: str) -> bool:
+    """Return True ONLY when user explicitly typed English text (never for voice notes)."""
+    if msg_type != "text" or not text:
+        return False
+    if re.search(r'[\u0600-\u06FF\u0900-\u097F]', text):
+        return False
+    tokens = set(re.findall(r"[a-zA-Z]+", text.lower()))
+    if tokens & _ROMAN_URDU_MARKERS:
+        return False
+    t_low = text.lower()
+    return any(marker in t_low for marker in _ENGLISH_PROSE_MARKERS)
+
+
+def _contains_fabricated_listings(text: str, sent_props: list) -> bool:
+    """Code-level kill switch: detect hallucinated property listings/options in LLM reply_text."""
+    if not text:
+        return False
+    t_low = text.lower()
+    # Allow discussion of already-sent properties when text references an actual sent property
+    if sent_props:
+        for sp in sent_props:
+            pid = str(sp.get("ID", "")).strip().lower()
+            if pid and pid != "n/a" and pid in t_low:
+                return False
+
+    # Pattern 1: Numbered or bulleted options (1., 2. or •) combined with property price/size signals
+    numbered_items = re.findall(r'(?:^|\n)\s*(?:\*?\s*\d+[\.\)]|\*|-|•)\s+[^\n]+', text)
+    listing_signals = ["crore", "lakh", "pkr", "rs ", "rs.", "sq ", "sqft", "sq ft", "sq.ft", "sqyd", "sq yd", "sq.yd", "marla", "kanal", "bhk", "demand"]
+    signal_lines = sum(1 for item in numbered_items if any(sig in item.lower() for sig in listing_signals))
+    if signal_lines >= 2:
+        return True
+
+    # Pattern 2: Structured single listing block fabricated by LLM (price + size + property type together)
+    has_price = bool(re.search(r'(\d+(?:\.\d+)?\s*(?:crore|lakh|cr|million)|(?:rs\.?|pkr)\s*\d[\d,]*)', t_low))
+    has_size = bool(re.search(r'\b\d+\s*(?:sq\s*\.?\s*(?:ft|yd)|sqft|sqyd|gaz|guz|marla|kanal)\b', t_low))
+    has_type_word = any(w in t_low for w in ["bungalow", "portion", "flat", "apartment", "house", "plot", "villa", "ghar"])
+    if has_price and has_size and has_type_word and not sent_props:
+        return True
+
+    return False
+
+
+def _build_next_question_fallback(session: dict) -> str:
+    """Deterministic Roman Urdu question asking only the next missing requirement."""
+    if not session.get("purpose"):
+        return "Janab, aap property kharidna chahte hain, rent par leni hai ya bechni hai? 🏠"
+    if not session.get("location"):
+        return "Janab, Karachi ke kis area mein property dekhna chahte hain? (jaise DHA, Clifton, Gulshan-e-Iqbal, Bahria Town, etc.) 📍"
+    if not session.get("property_type"):
+        return "Behtareen! Aap kis tarah ki property dekhna chahte hain? (Ghar/Bungalow, Flat, Portion, ya Plot) 🏡"
+    if not session.get("budget"):
+        return "Zabardast! Iske liye aapka budget range kya hai? 💰 (jaise 2 Crore ya 5-6 Crore)"
+    return "Janab, bas details confirm kar dein taake main Google Sheet se real options nikal kar bhej sakun! ✨"
+
 
 # =========================================================================================
 # PROFANITY FILTER
@@ -276,12 +394,13 @@ LOCATION_CLUSTERS = {
         "teen hatti", "lasbela", "mukka chowk"
     ],
     "east_highway": [
-        "scheme 33", "mosamiyat", "mausamiyat", "mosmiyat", "mausmiyat", "safoora", "safoora goth",
+        "scheme 33", "mosamiyat", "mausamiyat", "mosmiyat", "safoora", "safoora goth",
         "malir", "malir cantt", "model colony", "shah faisal", "airport", "university road",
         "saadi town", "saadi garden", "kaneez fatima", "kiran hospital", "dow ojha", "suparco",
         "memon medical", "rim jhim", "saima jinnah", "falcon complex", "askari 5",
         "jaffer-e-tayyar", "saudabad", "khokhrapar", "gulshan-e-maymar", "maymar", "ahsanabad",
-        "taiser town", "gulshan-e-roomi"
+        "taiser town", "gulshan-e-roomi", "gulzar-e-hijri", "gulzar e hijri",
+        "punjabi saudagaran", "punjabi saudagar", "sector 17-a"
     ],
     "bahria": [
         "bahria", "bahria town", "bahria town karachi", "btk", "bahria paradise", "bahria heights",
@@ -307,6 +426,169 @@ LOCATION_CLUSTERS = {
         "west wharf", "east wharf", "native jetty", "port grand"
     ]
 }
+
+# =========================================================================================
+# FLEXIBLE MATCHING HELPERS (Property Types, Multi-Location, BHK Range, Area Aliases)
+# =========================================================================================
+PROPERTY_TYPE_ALIASES = {
+    "house": {"house", "bungalow", "bangla", "ghar", "makan", "makaan", "villa", "kothi"},
+    "bungalow": {"house", "bungalow", "bangla", "ghar", "makan", "makaan", "villa", "kothi"},
+    "villa": {"house", "bungalow", "villa", "kothi"},
+    "flat": {"flat", "apartment", "apt", "penthouse", "suite"},
+    "apartment": {"flat", "apartment", "apt", "penthouse", "suite"},
+    "portion": {"portion", "upper portion", "lower portion", "ground portion", "floor"},
+    "plot": {"plot", "zameen", "land"},
+    "warehouse": {"warehouse", "godown", "godam", "factory"},
+    "commercial": {"commercial", "office", "shop", "showroom", "plaza"},
+    "shop": {"shop", "dukan", "commercial", "showroom"},
+    "office": {"office", "commercial", "commercial office"},
+}
+
+_AREA_ALIAS_GROUPS = [
+    {"dha", "defence", "defense", "defens"},
+    {"gulshan", "gulshan-e-iqbal", "gulshan e iqbal", "gulshan iqbal"},
+    {"johar", "gulistan-e-johar", "gulistan e johar", "gulistan johar"},
+    {"fb area", "federal b area", "f.b area", "f b area"},
+    {"bahria", "bahria town", "bahria town karachi", "btk"},
+    {"gulzar-e-hijri", "gulzar e hijri", "gulzar hijri"},
+    {"punjabi saudagaran", "punjabi saudagar"},
+    {"maymar", "gulshan-e-maymar", "gulshan e maymar"},
+    {"surjani", "surjani town"},
+    {"orangi", "orangi town"},
+    {"baldia", "baldia town"},
+    {"shah latif", "shah latif town"},
+    {"saddar", "saddar town"},
+    {"pechs", "pech"},
+    {"mosamiyat", "mausamiyat", "mosmiyat", "mausmiyat"},
+]
+
+_SUB_SOCIETY_TO_PARENT = {
+    "gulzar-e-hijri": "Scheme 33",
+    "gulzar e hijri": "Scheme 33",
+    "gulzar hijri": "Scheme 33",
+    "punjabi saudagaran": "Scheme 33",
+    "punjabi saudagar": "Scheme 33",
+    "mosamiyat": "Scheme 33",
+    "mausamiyat": "Scheme 33",
+    "mosmiyat": "Scheme 33",
+    "safoora": "Scheme 33",
+    "safoora goth": "Scheme 33",
+}
+
+
+def _expand_area_aliases(area: str) -> set:
+    area_low = (area or "").lower().strip()
+    if not area_low:
+        return set()
+    aliases = {area_low}
+    for group in _AREA_ALIAS_GROUPS:
+        if area_low in group or any(area_low == g for g in group):
+            aliases |= group
+    return aliases
+
+
+def _parse_location_query(location: str) -> tuple:
+    """Split 'Gulshan-e-Iqbal (Block 2, 3)' or 'DHA Phase 5' into (parent_area, sub_tokens)."""
+    if not location:
+        return ("", [])
+    loc_low = location.lower().strip()
+    sub_tokens = []
+
+    # 1. Check parenthesized sub-locations: e.g., 'Gulshan-e-Iqbal (Block 2, 3)'
+    paren_m = re.search(r'^(.*?)\s*\(([^)]+)\)\s*$', loc_low)
+    if paren_m:
+        parent = paren_m.group(1).strip()
+        inside = paren_m.group(2).strip()
+        # Infer prefix from first item if remaining items are numbers/letters (e.g. 'Block 2, 3')
+        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b', inside) if p.strip()]
+        inferred_prefix = ""
+        for part in parts:
+            pm = re.match(r'^(block|phase|sector|precinct|no\.?)\s+([a-z0-9-]+)$', part)
+            if pm:
+                inferred_prefix = pm.group(1).rstrip('.')
+                sub_tokens.append(f"{inferred_prefix} {pm.group(2)}".strip())
+            elif inferred_prefix and re.match(r'^[a-z0-9-]+$', part):
+                sub_tokens.append(f"{inferred_prefix} {part}".strip())
+            else:
+                sub_tokens.append(part)
+        return (parent, sub_tokens)
+
+    # 2. Check inline sub-variant: e.g., 'Gulshan-e-Iqbal Block 2 ya 3' or 'DHA Phase 5'
+    inline_m = re.search(r'^(.*?)\s+(block|phase|sector|precinct|no\.?)\s+(.+)$', loc_low)
+    if inline_m:
+        parent = inline_m.group(1).strip()
+        prefix = inline_m.group(2).rstrip('.').strip()
+        rest = inline_m.group(3).strip()
+        parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', rest) if p.strip()]
+        for part in parts:
+            part_clean = re.sub(rf'^{re.escape(prefix)}\s+', '', part).strip()
+            if part_clean:
+                sub_tokens.append(f"{prefix} {part_clean}".strip())
+        if parent:
+            return (parent, sub_tokens)
+
+    return (loc_low, sub_tokens)
+
+
+def _match_location_row(parent_area: str, sub_tokens: list, r_society: str, r_phase: str, r_city: str) -> bool:
+    comb = f"{r_society} {r_phase} {r_city}".lower()
+    if parent_area:
+        parent_aliases = _expand_area_aliases(parent_area)
+        parent_ok = any(
+            re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', comb)
+            for a in parent_aliases
+        )
+        if not parent_ok:
+            return False
+    if sub_tokens:
+        sub_ok = any(
+            re.search(rf'(?<![a-z0-9]){re.escape(sub)}(?![0-9])', comb)
+            for sub in sub_tokens
+        )
+        if not sub_ok:
+            return False
+    return True
+
+
+def _match_property_type(requested_type: str, row_type: str) -> bool:
+    if not requested_type:
+        return True
+    row_t = (row_type or "").lower().strip()
+    if not row_t:
+        return False
+    parts = [p.strip() for p in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', requested_type.lower()) if p.strip()]
+    for part in parts:
+        aliases = PROPERTY_TYPE_ALIASES.get(part, {part})
+        if part in row_t or any(re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', row_t) for a in aliases):
+            return True
+    return False
+
+
+def _parse_bhk_filter(bhk_val):
+    if bhk_val is None or str(bhk_val).strip() == "":
+        return None
+    s = str(bhk_val).lower().strip()
+    range_m = re.match(r'^(\d+)\s*(?:-|to|se|ya|or)\s*(\d+)$', s)
+    if range_m:
+        a, b = int(range_m.group(1)), int(range_m.group(2))
+        return (min(a, b), max(a, b))
+    single_m = re.search(r'\d+', s)
+    if single_m:
+        v = int(single_m.group(0))
+        return (v, v)
+    return None
+
+
+def _match_bhk(bhk_filter, row_bhk) -> bool:
+    if not bhk_filter:
+        return True
+    parsed_filter = _parse_bhk_filter(bhk_filter)
+    row_m = re.search(r'\d+', str(row_bhk or ""))
+    if parsed_filter and row_m:
+        val = int(row_m.group(0))
+        return parsed_filter[0] <= val <= parsed_filter[1]
+    return False
+
 
 # =========================================================================================
 # GOOGLE SHEETS CRM
@@ -542,11 +824,13 @@ class GoogleSheetCRM:
         except:
             return False, "System error"
 
-    def search_properties(self, location, property_type, purpose, bhk=None, budget=None, limit=2, exclude_ids=None, exclude_signatures=None):
+    def search_properties(self, location, property_type, purpose, bhk=None, budget=None, limit=2, exclude_ids=None, exclude_signatures=None, budget_is_range=False):
         if not self.client:
             return []
         exclude_ids = [str(x).strip() for x in (exclude_ids or []) if str(x).strip() and str(x).strip() != "N/A"]
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
+        parent_area, sub_tokens = _parse_location_query(location) if location else ("", [])
+        effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
         try:
             # The worksheet is the same as the sheet name
             try:
@@ -563,20 +847,26 @@ class GoogleSheetCRM:
                 
                 r_city = str(r.get("City", "")).lower()
                 r_society = str(r.get("Society_Area", "")).lower()
+                r_phase = str(r.get("Phase_Block", "")).lower()
                 r_type = str(r.get("Property_Type", "")).lower()
                 r_purpose = str(r.get("Listing_Type", "")).lower()
                 
-                # Basic matching
-                if location and location.lower() not in r_city and location.lower() not in r_society: continue
-                if property_type and property_type.lower() not in r_type: continue
-                if purpose and purpose.lower() not in r_purpose: continue
-                if bhk and str(bhk) not in str(r.get("BHK", "")): continue
+                # Flexible multi-value matching
+                if location and not _match_location_row(parent_area, sub_tokens, r_society, r_phase, r_city):
+                    continue
+                if property_type and not _match_property_type(property_type, r_type):
+                    continue
+                if purpose and purpose.lower() not in r_purpose:
+                    continue
+                if bhk and not _match_bhk(bhk, r.get("BHK", "")):
+                    continue
                 
-                if budget:
+                if effective_budget:
                     prop_demand = r.get("Demand_PKR", 0)
                     try:
                         prop_demand = int(str(prop_demand).replace(",", ""))
-                        if prop_demand > budget: continue # STRICT: Never exceed user budget
+                        if prop_demand > effective_budget:
+                            continue
                     except:
                         pass
                 
@@ -628,10 +918,13 @@ class GoogleSheetCRM:
             logger.error(f"search_properties error: {e}", exc_info=True)
             return []
 
-    def search_similar_properties(self, location, property_type, purpose, exclude_ids=None, budget=None, bhk=None, size=None, exclude_signatures=None):
+    def search_similar_properties(self, location, property_type, purpose, exclude_ids=None, budget=None, bhk=None, size=None, exclude_signatures=None, budget_is_range=False):
         if not self.client: return None
         exclude_ids = [str(x).strip() for x in (exclude_ids or []) if str(x).strip() and str(x).strip() != "N/A"]
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
+        parent_area, _ = _parse_location_query(location) if location else ("", [])
+        bhk_range = _parse_bhk_filter(bhk)
+        effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
         try:
             try:
                 sheet = self.doc.worksheet(self.sheet_id)
@@ -649,14 +942,15 @@ class GoogleSheetCRM:
                 
                 r_city = str(r.get("City", "")).lower()
                 r_society = str(r.get("Society_Area", "")).lower()
+                r_phase = str(r.get("Phase_Block", "")).lower()
                 r_type = str(r.get("Property_Type", "")).lower()
                 r_purpose = str(r.get("Listing_Type", "")).lower()
                 
                 # STRICT: Purpose MUST match (Buy vs Rent)
                 if purpose and purpose.lower() not in r_purpose: continue
 
-                # STRICT: Property Type MUST match (House vs Flat vs Plot etc.)
-                if property_type and property_type.lower() not in r_type: continue
+                # Flexible multi-value property type matching
+                if property_type and not _match_property_type(property_type, r_type): continue
                 
                 bhk_str = f"{r.get('BHK')} BHK " if r.get('BHK') else ""
                 size_str = f"{r.get('Size')} " if r.get('Size') else ""
@@ -675,9 +969,13 @@ class GoogleSheetCRM:
                 direct_match = False
                 cluster_match = False
                 if location:
-                    loc_lower = location.lower().strip()
-                    r_comb_loc = f"{r_society} {r_city}".lower()
-                    direct_match = loc_lower in r_comb_loc or any(len(w) > 2 and w in r_comb_loc for w in loc_lower.split())
+                    loc_lower = (parent_area or location).lower().strip()
+                    r_comb_loc = f"{r_society} {r_phase} {r_city}".lower()
+                    parent_aliases = _expand_area_aliases(loc_lower)
+                    direct_match = any(
+                        re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', r_comb_loc)
+                        for a in parent_aliases
+                    )
                     user_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in loc_lower for a in areas)]
                     prop_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in r_comb_loc for a in areas)]
                     cluster_match = bool(set(user_clusters) & set(prop_clusters))
@@ -696,13 +994,13 @@ class GoogleSheetCRM:
 
                 budget_diff = False
                 budget_penalty = 0
-                if budget and prop_demand > 0:
-                    # HARD CAP: Never recommend property > 130% of user budget
-                    if prop_demand > budget * 1.3:
+                if effective_budget and prop_demand > 0:
+                    # HARD CAP: Never recommend property > 130% of effective budget
+                    if prop_demand > effective_budget * 1.3:
                         continue
-                    if prop_demand > budget:
+                    if prop_demand > effective_budget:
                         budget_diff = True
-                        ratio = (prop_demand - budget) / budget
+                        ratio = (prop_demand - effective_budget) / effective_budget
                         budget_penalty = int(ratio * 60)
 
                 # ── BHK Compatibility Check ──
@@ -710,21 +1008,16 @@ class GoogleSheetCRM:
                 prop_bhk_val = None
                 raw_bhk = str(r.get("BHK", "")).strip()
                 if raw_bhk:
-                    try:
-                        prop_bhk_val = int(raw_bhk)
-                    except:
-                        pass
+                    m_bhk = re.search(r'\d+', raw_bhk)
+                    if m_bhk:
+                        prop_bhk_val = int(m_bhk.group(0))
                 
-                if bhk and prop_bhk_val is not None:
-                    try:
-                        u_bhk_val = int(bhk)
-                        if prop_bhk_val != u_bhk_val:
-                            bhk_diff = True
-                            bhk_diff_abs = abs(prop_bhk_val - u_bhk_val)
-                            if bhk_diff_abs > 1:
-                                continue
-                    except:
-                        pass
+                if bhk_range and prop_bhk_val is not None:
+                    if not (bhk_range[0] <= prop_bhk_val <= bhk_range[1]):
+                        bhk_diff = True
+                        bhk_diff_abs = min(abs(prop_bhk_val - bhk_range[0]), abs(prop_bhk_val - bhk_range[1]))
+                        if bhk_diff_abs > 1:
+                            continue
 
                 loc_diff = not direct_match
 
@@ -868,9 +1161,15 @@ def format_price_pk(val, is_urdu=False):
         return f"{num:,}"
 
 def format_search_confirmation(session, is_urdu=False):
+    # Enforce Roman Urdu default across confirmation cards
+    is_urdu = False
     is_sell = session.get("purpose") == "sell"
     b_val = session.get("budget")
-    budget = format_price_pk(b_val, is_urdu=is_urdu) if b_val else "-"
+    b_min = session.get("budget_min")
+    if session.get("budget_is_range") and b_min and b_val and b_min != b_val:
+        budget = f"{format_price_pk(b_min, is_urdu=False)} - {format_price_pk(b_val, is_urdu=False)}"
+    else:
+        budget = format_price_pk(b_val, is_urdu=False) if b_val else "-"
 
     if is_urdu:
         maqsad_map = {"buy": "خریدنا", "sell": "بیچنا", "rent": "کرایہ"}
@@ -1052,8 +1351,10 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
     sent_props = session.get("sent_properties", [])
     exclude_ids = [str(p.get("ID", "")).strip() for p in sent_props if p.get("ID") and str(p.get("ID", "")).strip() != "N/A"]
     exclude_signatures = [f"{str(p.get('Title', '')).strip().lower()}|{str(p.get('Location', '')).strip().lower()}" for p in sent_props]
+    is_budget_range = bool(session.get("budget_is_range"))
     
     properties = []
+    broad_fallback_note = None
     if not is_recommendation:
         properties = crm.search_properties(
             location=session.get("location"),
@@ -1063,13 +1364,60 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
             budget=session.get("budget"),
             limit=10,
             exclude_ids=exclude_ids,
-            exclude_signatures=exclude_signatures
+            exclude_signatures=exclude_signatures,
+            budget_is_range=is_budget_range
         )
+        # Smart Broad Fallback: if exact sub-location (e.g. Block 2/3) has 0 listings,
+        # automatically search the parent area (e.g. poora Gulshan-e-Iqbal / Scheme 33) before giving up!
+        if not properties and session.get("location"):
+            orig_loc = str(session.get("location"))
+            parent_area, sub_tokens = _parse_location_query(orig_loc)
+            if sub_tokens and parent_area:
+                parent_props = crm.search_properties(
+                    location=parent_area,
+                    property_type=session.get("property_type"),
+                    purpose=session.get("purpose"),
+                    bhk=session.get("bhk"),
+                    budget=session.get("budget"),
+                    limit=10,
+                    exclude_ids=exclude_ids,
+                    exclude_signatures=exclude_signatures,
+                    budget_is_range=is_budget_range
+                )
+                if parent_props:
+                    properties = parent_props
+                    broad_fallback_note = (
+                        f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
+                        f"lekin poore *{parent_area.title()}* mein aapki requirements ke mutabiq yeh options available hain 👇"
+                    )
+            if not properties:
+                parent_scheme = _SUB_SOCIETY_TO_PARENT.get((parent_area or orig_loc).lower().strip())
+                if parent_scheme:
+                    scheme_props = crm.search_properties(
+                        location=parent_scheme,
+                        property_type=session.get("property_type"),
+                        purpose=session.get("purpose"),
+                        bhk=session.get("bhk"),
+                        budget=session.get("budget"),
+                        limit=10,
+                        exclude_ids=exclude_ids,
+                        exclude_signatures=exclude_signatures,
+                        budget_is_range=is_budget_range
+                    )
+                    if scheme_props:
+                        properties = scheme_props
+                        broad_fallback_note = (
+                            f"Janab, *{orig_loc}* mein is waqt exact listing available nahi mili, "
+                            f"lekin poore *{parent_scheme}* area mein aapki requirements ke mutabiq yeh options available hain 👇"
+                        )
     elif session.get("recommended_property"):
         properties = [session["recommended_property"]]
         session["recommended_property"] = None
     
     if properties:
+        if broad_fallback_note:
+            send_whatsapp_text(tenant_id, from_number, broad_fallback_note, wa_token)
+            chat_hist.append({"role": "assistant", "content": broad_fallback_note})
         extra_count = len(properties) - 1
         p = properties[0]
         
@@ -1151,7 +1499,8 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
             exclude_ids=exclude_ids,
             budget=session.get("budget"),
             bhk=session.get("bhk"),
-            exclude_signatures=exclude_signatures
+            exclude_signatures=exclude_signatures,
+            budget_is_range=is_budget_range
         )
         
         if rec:
@@ -1167,48 +1516,22 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
             u_bhk = session.get("bhk")
             p_bhk = diag.get("prop_bhk")
             ptype = str(session.get("property_type") or "ghar").lower()
-            ptype_display = "ghar" if ptype in ["house", "bangla", "ghar"] else ("flat" if ptype in ["flat", "apartment"] else ("plot" if ptype == "plot" else ptype))
+            ptype_display = "ghar" if ptype in ["house", "bangla", "ghar", "bungalow"] else ("flat" if ptype in ["flat", "apartment"] else ("plot" if ptype == "plot" else ptype))
 
-            # Detect Urdu script from recent conversation
-            is_urdu_script = False
-            if user_msg:
-                is_urdu_script = bool(re.search(r'[\u0600-\u06FF]', user_msg))
-            elif chat_hist:
-                last_u = next((m.get("content", "") for m in reversed(chat_hist) if m.get("role") == "user"), "")
-                is_urdu_script = bool(re.search(r'[\u0600-\u06FF]', last_u))
-
-            # Smart contextual explanation based on which requirement(s) differed:
-            if is_urdu_script:
-                u_b_pk_u = format_price_pk(u_b_val, is_urdu=True) if u_b_val else ""
-                p_b_pk_u = format_price_pk(p_b_val, is_urdu=True) if p_b_val else ""
-                bhk_u_txt = f"{u_bhk} بیڈ رومز کا " if u_bhk else ""
-
-                if reason == "budget_higher":
-                    msg = f"جناب، آپ کے بتائے ہوئے بجٹ ({u_b_pk_u}) کے اندر {u_loc} میں {bhk_u_txt}میچ نہیں مل سکا 🔎\n\nلیکن اسی علاقے ({u_loc}) میں ایک بہترین آپشن ملا ہے جس کی ڈیمانڈ تھوڑی سی اوپر ({p_b_pk_u}) ہے۔ اگر کہیں تو میں وہ دکھاؤں؟ یا آپ ضروریات تبدیل کرنا چاہتے ہیں؟"
-                elif reason == "nearby_location":
-                    msg = f"جناب، {u_loc} میں آپ کے بجٹ کے مطابق میچ نہیں مل سکا 🔎\n\nلیکن آپ کے بتائے ہوئے بجٹ اور ضروریات کے مطابق بالکل قریبی علاقے (*{p_loc}*) میں ایک بہترین آپشن ملا ہے (ڈیمانڈ {p_b_pk_u})۔ اگر کہیں تو میں وہ دکھاؤں؟"
-                elif reason == "bhk_diff":
-                    msg = f"جناب، {u_loc} میں {u_bhk} بیڈ رومز کا میچ نہیں مل سکا 🔎\n\nلیکن اسی علاقے میں آپ کے بجٹ کے اندر *{p_bhk} بیڈ رومز* کا ایک بہترین آپشن ملا ہے (ڈیمانڈ {p_b_pk_u})۔ کیا آپ وہ دیکھنا چاہیں گے؟"
-                elif reason == "location_and_budget":
-                    msg = f"جناب، {u_loc} میں آپ کے بجٹ کے مطابق میچ نہیں مل سکا 🔎\n\nخیر اس سے ملتا جلتا ایک بہترین آپشن قریبی علاقے (*{p_loc}*) میں ملا ہے جس کی ڈیمانڈ {p_b_pk_u} ہے۔ اگر کہیں تو میں وہ دکھاؤں؟"
-                else:
-                    msg = f"جناب، آپ کی عین ضروریات کے مطابق میچ نہیں مل سکا 🔎\n\nخیر اس سے ملتا جلتا ایک بہترین آپشن (*{p_loc}*) میں ملا ہے جس کی ڈیمانڈ {p_b_pk_u} ہے۔ اگر کہیں تو میں وہ دکھاؤں؟"
-                
-                btn_list = ["ہاں، دکھائیں ✨", "تبدیل کریں 🔄"]
+            # Lock recommendations & interactive buttons strictly to Roman Urdu
+            bhk_r_txt = f"{u_bhk} bedrooms ka " if u_bhk else ""
+            if reason == "budget_higher":
+                msg = f"Janab, aapke bataye hue budget ({u_b_str}) ke andar {u_loc} mein {bhk_r_txt}{ptype_display} nahi mil saka 🔎\n\nLekin usi ilaqay ({u_loc}) mein ek behtareen option mila hai jiski Demand thori si ooper ({p_b_str}) hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
+            elif reason == "nearby_location":
+                msg = f"Janab, {u_loc} mein aapke budget ({u_b_str}) ke mutabiq exact match nahi mila 🔎\n\nLekin aapke budget aur {f'{u_bhk} bedrooms' if u_bhk else 'requirements'} ke mutabiq bilkul qareebi ilaqay (*{p_loc}*) mein ek behtareen option mila hai (Demand {p_b_str}). Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
+            elif reason == "bhk_diff":
+                msg = f"Janab, {u_loc} mein {u_bhk} bedrooms ka match nahi mil saka 🔎\n\nLekin usi ilaqay mein aapke budget ({u_b_str}) ke andar *{p_bhk} bedrooms* ka ek behtareen option mila hai (Demand {p_b_str}). Kya aap wo dekhna chahenge?"
+            elif reason == "location_and_budget":
+                msg = f"Janab, {u_loc} mein aapke budget ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option qareebi ilaqay (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
             else:
-                bhk_r_txt = f"{u_bhk} bedrooms ka " if u_bhk else ""
-                if reason == "budget_higher":
-                    msg = f"Janab, aapke bataye hue budget ({u_b_str}) ke andar {u_loc} mein {bhk_r_txt}{ptype_display} nahi mil saka 🔎\n\nLekin usi ilaqay ({u_loc}) mein ek behtareen option mila hai jiski Demand thori si ooper ({p_b_str}) hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-                elif reason == "nearby_location":
-                    msg = f"Janab, {u_loc} mein aapke budget ({u_b_str}) ke mutabiq exact match nahi mila 🔎\n\nLekin aapke budget aur {f'{u_bhk} bedrooms' if u_bhk else 'requirements'} ke mutabiq bilkul qareebi ilaqay (*{p_loc}*) mein ek behtareen option mila hai (Demand {p_b_str}). Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-                elif reason == "bhk_diff":
-                    msg = f"Janab, {u_loc} mein {u_bhk} bedrooms ka match nahi mil saka 🔎\n\nLekin usi ilaqay mein aapke budget ({u_b_str}) ke andar *{p_bhk} bedrooms* ka ek behtareen option mila hai (Demand {p_b_str}). Kya aap wo dekhna chahenge?"
-                elif reason == "location_and_budget":
-                    msg = f"Janab, {u_loc} mein aapke budget ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option qareebi ilaqay (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
-                else:
-                    msg = f"Janab, aapki exact requirements ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
+                msg = f"Janab, aapki exact requirements ke mutabiq match nahi mila 🔎\n\nKher us se milta julta ek behtareen option (*{p_loc}*) mein mila hai jiski Demand {p_b_str} hai. Agar kahein toh main wo dikhaun? Ya aap requirements change karna chahte hain?"
 
-                btn_list = ["Haan, dikhao ✨", "Change Req 🔄"]
+            btn_list = ["Haan, dikhao ✨", "Change Req 🔄"]
 
             send_whatsapp_buttons(tenant_id, from_number, msg, btn_list, wa_token)
             chat_hist.append({"role": "assistant", "content": msg})
@@ -1258,60 +1581,176 @@ LAKH_WORDS = ["lakh", "lakhs", "lac", "lacs", "لاکھ", "लाख"]
 HAZAR_WORDS = ["hazar", "hazaar", "k", "ہزار", "हज़ार"]
 MILLION_WORDS = ["million", "mn", "m"]
 
-def parse_south_asian_budget(text: str):
-    if not text: return None
+def _unit_multiplier(unit: str) -> int:
+    u = (unit or "").lower().strip()
+    if u in CRORE_WORDS:
+        return 10000000
+    if u in LAKH_WORDS:
+        return 100000
+    if u in HAZAR_WORDS:
+        return 1000
+    if u in MILLION_WORDS:
+        return 1000000
+    return 1
+
+
+def parse_budget_info(text: str):
+    """Parse single or range South Asian budgets (e.g. '5-6 Crore', '5 se 6 crore', '2 crore').
+    Returns dict {'amount': upper_int, 'min': lower_int|None, 'is_range': bool} or None.
+    """
+    if not text:
+        return None
     text_clean = text.lower().replace(",", "")
-
-    # 1. Check word-based number + unit (e.g. "دو کروڑ", "दो करोर", "do crore", "dedh crore")
-    for w_num, val in sorted(WORD_TO_NUM.items(), key=lambda x: len(x[0]), reverse=True):
-        for unit in CRORE_WORDS:
-            pattern = rf'(?:^|\s|[^\w]){re.escape(w_num)}\s+{re.escape(unit)}(?:$|\s|[^\w])'
-            if re.search(pattern, text_clean):
-                return int(val * 10000000)
-        for unit in LAKH_WORDS:
-            pattern = rf'(?:^|\s|[^\w]){re.escape(w_num)}\s+{re.escape(unit)}(?:$|\s|[^\w])'
-            if re.search(pattern, text_clean):
-                return int(val * 100000)
-        for unit in HAZAR_WORDS:
-            pattern = rf'(?:^|\s|[^\w]){re.escape(w_num)}\s+{re.escape(unit)}(?:$|\s|[^\w])'
-            if re.search(pattern, text_clean):
-                return int(val * 1000)
-        for unit in MILLION_WORDS:
-            pattern = rf'(?:^|\s|[^\w]){re.escape(w_num)}\s+{re.escape(unit)}(?:$|\s|[^\w])'
-            if re.search(pattern, text_clean):
-                return int(val * 1000000)
-
-    # 2. Check digits + unit (e.g. "2 crore", "20 lakh", "2کروڑ", "1.5 cr")
     all_units = CRORE_WORDS + LAKH_WORDS + HAZAR_WORDS + MILLION_WORDS
-    units_pattern = '|'.join(re.escape(u) for u in all_units)
-    match = re.search(rf'(\d*\.\d+|\d+)\s*({units_pattern})\b', text_clean)
+    units_pattern = '|'.join(re.escape(u) for u in sorted(all_units, key=len, reverse=True))
+
+    # 1a. Range with two units: e.g. "5 crore se 6 crore" / "5 cr - 6 cr"
+    two_unit_range = re.search(
+        rf'(\d*\.\d+|\d+)\s*({units_pattern})\s*(?:-|–|—|\bto\b|\bse\b|\bya\b)\s*(\d*\.\d+|\d+)\s*({units_pattern})\b',
+        text_clean
+    )
+    if two_unit_range:
+        v1 = float(two_unit_range.group(1)) * _unit_multiplier(two_unit_range.group(2))
+        v2 = float(two_unit_range.group(3)) * _unit_multiplier(two_unit_range.group(4))
+        lo, hi = int(min(v1, v2)), int(max(v1, v2))
+        return {"amount": hi, "min": lo, "is_range": lo != hi}
+
+    # 1b. Range with trailing unit: e.g. "5-6 crore", "5 se 6 crore", "5 to 6 cr", "50-60 lakh"
+    digit_range = re.search(
+        rf'(\d*\.\d+|\d+)\s*(?:-|–|—|\bto\b|\bse\b|\bya\b)\s*(\d*\.\d+|\d+)\s*({units_pattern})\b',
+        text_clean
+    )
+    if digit_range:
+        mult = _unit_multiplier(digit_range.group(3))
+        v1 = float(digit_range.group(1)) * mult
+        v2 = float(digit_range.group(2)) * mult
+        lo, hi = int(min(v1, v2)), int(max(v1, v2))
+        return {"amount": hi, "min": lo, "is_range": lo != hi}
+
+    # 1c. Word-number range with trailing unit: e.g. "panch se che crore" / "do ya teen crore"
+    word_keys = '|'.join(re.escape(k) for k in sorted(WORD_TO_NUM.keys(), key=len, reverse=True))
+    word_range = re.search(
+        rf'\b({word_keys})\s+(?:se|to|ya|or|-)\s+({word_keys})\s+({units_pattern})\b',
+        text_clean
+    )
+    if word_range:
+        mult = _unit_multiplier(word_range.group(3))
+        v1 = WORD_TO_NUM[word_range.group(1)] * mult
+        v2 = WORD_TO_NUM[word_range.group(2)] * mult
+        lo, hi = int(min(v1, v2)), int(max(v1, v2))
+        return {"amount": hi, "min": lo, "is_range": lo != hi}
+
+    # 2. Single word-based number + unit (e.g. "دو کروڑ", "do crore", "dedh crore")
+    for w_num, val in sorted(WORD_TO_NUM.items(), key=lambda x: len(x[0]), reverse=True):
+        for unit in all_units:
+            pattern = rf'(?:^|\s|[^\w]){re.escape(w_num)}\s+{re.escape(unit)}(?:$|\s|[^\w])'
+            if re.search(pattern, text_clean):
+                amt = int(val * _unit_multiplier(unit))
+                return {"amount": amt, "min": None, "is_range": False}
+
+    # 3. Single digits + unit (e.g. "2 crore", "20 lakh", "1.5 cr")
+    match = re.search(rf'(\d*\.\d+|\d+)\s*({units_pattern})(?:$|\s|[^\w])', text_clean)
     if match:
         val = float(match.group(1))
-        unit = match.group(2)
-        if unit in CRORE_WORDS: return int(val * 10000000)
-        if unit in LAKH_WORDS: return int(val * 100000)
-        if unit in HAZAR_WORDS: return int(val * 1000)
-        if unit in MILLION_WORDS: return int(val * 1000000)
+        amt = int(val * _unit_multiplier(match.group(2)))
+        return {"amount": amt, "min": None, "is_range": False}
 
-    # 3. Raw digit check (5 to 10 digits e.g. 20000000)
+    # 4. Raw digit range (e.g. "50000-60000") or single raw digits
+    raw_range = re.search(r'\b(\d{5,10})\s*(?:-|–|to|se)\s*(\d{5,10})\b', text_clean)
+    if raw_range:
+        v1, v2 = int(raw_range.group(1)), int(raw_range.group(2))
+        return {"amount": max(v1, v2), "min": min(v1, v2), "is_range": v1 != v2}
+
     digits = re.search(r'\b(\d{5,10})\b', text_clean)
     if digits:
-        return int(digits.group(1))
+        return {"amount": int(digits.group(1)), "min": None, "is_range": False}
 
     return None
 
+
+def parse_south_asian_budget(text: str):
+    info = parse_budget_info(text)
+    return info["amount"] if info else None
+
+
 def extract_bhk(text: str, prop_type: str, last_ai: str):
-    if prop_type in ["plot", "warehouse", "zameen"]: return None
-    match = re.search(r'(\d+)\s*(bhk|bed|bedroom|br|beds|bedrooms)', text.lower())
-    if match: return int(match.group(1))
-    
-    if "bedroom" in last_ai.lower() or "bed" in last_ai.lower():
+    if prop_type and str(prop_type).lower() in ["plot", "warehouse", "zameen"]:
+        return None
+    t_low = text.lower()
+    # Support multi-value/range rooms e.g. '5-6 rooms', '5 ya 6 bedrooms', '4-5 kamre'
+    range_m = re.search(r'\b(\d+)\s*(?:-|–|to|se|ya|or)\s*(\d+)\s*(bhk|beds?|bedrooms?|br|rooms?|kamr[aeoy]n?)\b', t_low)
+    if range_m:
+        a, b = int(range_m.group(1)), int(range_m.group(2))
+        return f"{min(a, b)}-{max(a, b)}"
+
+    match = re.search(r'\b(\d+)\s*(bhk|beds?|bedrooms?|br|rooms?|kamr[aeoy]n?)\b', t_low)
+    if match:
+        return int(match.group(1))
+
+    if any(k in last_ai.lower() for k in ["bedroom", "bed", "room", "kamr"]):
         words = text.split()
-        if len(words) <= 3:
+        if len(words) <= 4:
+            r_only = re.match(r'^(\d+)\s*(?:-|to|se|ya|or)\s*(\d+)$', text.strip().lower())
+            if r_only:
+                a, b = int(r_only.group(1)), int(r_only.group(2))
+                return f"{min(a, b)}-{max(a, b)}"
             for w in words:
                 if w.isdigit() and 1 <= int(w) <= 15:
                     return int(w)
     return None
+
+
+def extract_property_type(text: str):
+    """Extract single or multi-value property types (e.g. 'Bungalow / Portion', 'house', 'flat')."""
+    if not text:
+        return None
+    t_low = text.lower()
+    found = []
+    # Ordered checks so multi-type queries like 'Bungalow ya Portion' capture both!
+    if re.search(r'\b(bungalow|bangla|bunglow|bungalows)\b', t_low):
+        found.append("Bungalow")
+    elif re.search(r'\b(house|ghar|makan|makaan|villa|kothi|کوتھی|گھر|مکان|بنګلہ)\b', t_low):
+        found.append("house")
+
+    if re.search(r'\b(portion|upper portion|lower portion|ground portion|portions)\b', t_low):
+        found.append("Portion" if found else "portion")
+
+    if re.search(r'\b(flat|flats|apartment|apartments|apt|penthouse)\b', t_low):
+        found.append("Flat" if found else "flat")
+
+    if re.search(r'\b(plot|plots|zameen|land)\b', t_low):
+        found.append("Plot" if found else "plot")
+
+    if re.search(r'\b(warehouse|godown|godam|factory)\b', t_low):
+        found.append("Warehouse" if found else "warehouse")
+
+    if re.search(r'\b(shop|dukan|office|showroom|commercial)\b', t_low) and not found:
+        if "shop" in t_low or "dukan" in t_low:
+            found.append("shop")
+        elif "office" in t_low:
+            found.append("office")
+        else:
+            found.append("commercial")
+
+    if not found:
+        return None
+    if len(found) == 1:
+        return found[0]
+    return " / ".join(dict.fromkeys(found))
+
+
+def extract_purpose(text: str):
+    if not text:
+        return None
+    t_low = text.lower()
+    if re.search(r'\b(sell|bechna|bechni|bechnay|bechne|for sale)\b', t_low):
+        return "sell"
+    if re.search(r'\b(rent|kiraya|kiraye|kiray|lease|on rent)\b', t_low):
+        return "rent"
+    if re.search(r'\b(buy|purchase|kharidna|kharidni|khareedna|khareedni|lena|leni|lene)\b', t_low):
+        return "buy"
+    return None
+
 
 def extract_size(text: str):
     match = re.search(r'(\d+)\s*(gaz|guz|sq\s*yd|sqyd|sq\s*ft|sqft|marla|kanal|acre)', text.lower())
@@ -1456,7 +1895,8 @@ KARACHI_AREAS = [
     "m9", "national highway", "superhighway", "m9 motorway",
     "kathore", "thano ahmed khan", "five star", "five star chowrangi",
     "anda mor", "anda more", "power house chowrangi", "gulzar-e-hijri",
-    "gulzar e hijri", "gulzar hijri", "shah latif", "shah latif town",
+    "gulzar e hijri", "gulzar hijri", "punjabi saudagaran", "punjabi saudagar",
+    "punjabi saudagaran phase 1", "punjabi saudagaran phase 2", "shah latif", "shah latif town",
     "shah latif sector 14", "shah latif sector 15", "shah latif sector 16", "shah latif sector 17",
     "shah latif sector 18", "shah latif sector 19", "gadap", "gadap town",
     "gadap city", "deh murad memon goth", "murad memon goth", "songal",
@@ -1866,10 +2306,47 @@ def extract_location(text: str, last_ai: str):
         return None
     # Check multi-word areas first (longer matches first)
     sorted_areas = sorted(KARACHI_AREAS, key=len, reverse=True)
+    matched_loc = None
     for loc in sorted_areas:
         if loc in text_lower:
-            return loc.title()
-    return None
+            matched_loc = loc
+            break
+    if not matched_loc:
+        return None
+
+    # Normalize generic aliases to clean parent names when combining multi-sub-locations
+    # e.g., "Gulshan-e-Iqbal Block 2 ya 3" OR "Block 2 ya 3 Gulshan" -> "Gulshan-E-Iqbal (Block 2, 3)"
+    parent_key = matched_loc
+    sub_prefix = None
+    for k, info in LOCATION_SUB_VARIANTS.items():
+        if matched_loc == k or matched_loc.startswith(k + " "):
+            parent_key = k
+            sub_prefix = info.get("type")
+            break
+
+    multi_m = re.search(
+        r'\b(block|phase|sector|precinct|no\.?)\s+([a-z0-9-]+(?:\s*(?:,|/|&|\bya\b|\bor\b|\band\b)\s*(?:block|phase|sector|precinct|no\.?)?\s*[a-z0-9-]+)+)',
+        text_lower
+    )
+    if multi_m:
+        prefix = multi_m.group(1).rstrip('.').title()
+        raw_vals = multi_m.group(2)
+        vals = []
+        for part in re.split(r'[,/|&]+|\bya\b|\bor\b|\band\b', raw_vals):
+            p_clean = re.sub(r'^(?:block|phase|sector|precinct|no\.?)\s+', '', part.strip()).strip()
+            # Guard against trailing words like 'mein', 'ke', 'ka'
+            p_clean = re.split(r'\s+', p_clean)[0] if p_clean else ""
+            if p_clean and p_clean not in ["mein", "me", "ka", "ke", "ki", "ko", "se", "for"]:
+                vals.append(p_clean.upper() if len(p_clean) == 1 and p_clean.isalpha() else p_clean)
+        if len(vals) >= 2:
+            canonical_parent = "DHA" if parent_key in ["dha", "defence"] else (
+                "Gulshan-e-Iqbal" if parent_key in ["gulshan", "gulshan-e-iqbal", "gulshan e iqbal"] else (
+                    "Gulistan-e-Johar" if parent_key in ["johar", "gulistan-e-johar", "gulistan e johar"] else parent_key.title()
+                )
+            )
+            return f"{canonical_parent} ({prefix} {', '.join(vals)})"
+
+    return matched_loc.title()
 
 # =========================================================================================
 # LLM ENGINE
@@ -1892,10 +2369,11 @@ OUTPUT ONLY JSON.
 }
 
 <core_identity>
-  <scope>You ONLY deal in KARACHI properties. NOT Lahore, NOT Islamabad, NOT Peshawar, NOT Multan, NOT Quetta — ONLY KARACHI and its areas/localities. When you ask for location, you are asking for a KARACHI AREA (e.g., DHA, Clifton, Bahria Town Karachi, Gulshan-e-Iqbal, North Nazimabad, Gulberg, Malir, PECHS, Scheme 33, Mosamiyat, etc.) — NOT a city name.</scope>
+  <scope>You ONLY deal in KARACHI properties. NOT Lahore, NOT Islamabad, NOT Peshawar, NOT Multan, NOT Quetta — ONLY KARACHI and its areas/localities. When you ask for location, you are asking for a KARACHI AREA (e.g., DHA, Clifton, Bahria Town Karachi, Gulshan-e-Iqbal, North Nazimabad, Gulberg, Malir, PECHS, Scheme 33, Mosamiyat, Gulzar-e-Hijri, Punjabi Saudagaran, etc.) — NOT a city name.</scope>
+  <anti_hallucination>CRITICAL KILL SWITCH: NEVER write, invent, guess, or mention ANY property listings, options, prices, demand amounts, square feet/yards, or numbered lists (1., 2., 3.) in your reply_text — even if the user says "jo jo available hain bata do". You do NOT have access to inventory. Only the Python backend reads Google Sheets and sends real properties.</anti_hallucination>
   <handoff>If user asks to speak to agent/visit office/finalise deal → intent: "handoff", reply: "Janab, main aapki chat apne senior agent ko assign kar raha hoon, woh abhi aapse raabta karenge."</handoff>
-  <goodbye>If user says Shukriya/Thanks/Theek hai/Jazakallah to end chat → intent: "goodbye", reply naturally. Do NOT restart funnel.</goodbye>
-  <tone>Match user's language & script: Urdu script → 100% pure Urdu script, Roman Urdu → 100% Roman Urdu, English → English. NEVER mix English and Urdu scripts in the same sentence. Address respectfully as 'Janab' (or 'جناب').</tone>
+  <goodbye>If user says Shukriya/Thanks/Theek hai/Jazakallah to end chat → intent: "goodbye", reply naturally in Roman Urdu. Do NOT restart funnel.</goodbye>
+  <tone>Default output language is ALWAYS pure Roman Urdu (English alphabet). Switch to English ONLY if the user explicitly typed in English (NEVER for voice notes or Urdu/Roman Urdu). Address respectfully as 'Janab'.</tone>
 </core_identity>"""
 
 PROMPT_CORE = PK_MASTER_PROMPT
@@ -1917,20 +2395,23 @@ Do NOT ask "aap Karachi, Lahore, Islamabad mein se kahan?" — you ONLY operate 
 
     "property_types": """PROPERTY TYPES & FIELDS: Map ghar/bangla→house, flat/apartment→flat (if user says "apartment" treat as flat, do NOT re-ask), portion/upper/lower portion→portion, plot/zameen→plot. For BUY/RENT: need purpose, location, property_type, budget. For SELL: need purpose, location, property_type, budget(Demand) + ask Name with Demand. For house/flat/portion→ask Bedrooms (NEVER say 'BHK'). For plot/warehouse/zameen→ask size.""",
 
-    "intent_rules": """INTENT RULES: Set intent="search" ONLY when: (A) ALL requirements gathered, OR (B) user stubbornly insists after being asked. NEVER set search on first message if requirements missing — use "qa" first. If ACTIVE PROPERTY DETAILS provided → answer from it only. Multiple properties sent but none selected → ask user to clarify via image reply or last 2 digits of ID.""",
+    "no_hallucinated_listings": """ANTI-HALLUCINATION HARD RULE (CRITICAL):
+- NEVER invent, fabricate, guess, or list ANY property options, prices, sqft/sqyd sizes, or numbered options (1., 2., etc.) inside your `reply_text` — even if the user says "jo jo available hain bata do", "list dikhao", or "options bhejo".
+- Properties are ONLY fetched and sent by the Python backend from Google Sheets.
+- If the user asks to see available listings and requirements (purpose, location, type, budget) are present, set `intent`: "search" and set `reply_text` to a short non-listing acknowledgment like "Bilkul Janab, main abhi aapki requirements ke mutabiq real options check karta hoon." """,
+
+    "intent_rules": """INTENT RULES: Set intent="search" whenever: (A) core requirements (purpose, location, property_type, budget) are gathered, OR (B) user asks to see available options ("jo available hain bata do", "dikhao", "bhejo"). NEVER fabricate options in reply_text. NEVER set search on first message if location/type/budget are missing — use "qa" first to ask ONE missing requirement. If ACTIVE PROPERTY DETAILS provided → answer from it only.""",
 
     "visit_flow": """VISIT FLOW: User wants to visit a property that was already sent → intent: "visit", funnel_state: "AWAITING_VISIT_INFO". CRITICAL: NEVER set intent to "visit" or funnel_state to "AWAITING_VISIT_INFO" if no properties have been sent yet (when sent_properties is empty). If user has not seen properties yet, focus on collecting their missing requirements (location, budget, type) and searching properties first! When properties are sent: One property sent → auto-select. Multiple → ask for ID's last 2 digits + name. IF user asks a question instead of giving name, answer the question and politely remind them to provide their full name if they still want to visit.""",
 
-    "language": """LANGUAGE & SCRIPT (CRITICAL):
-- Strictly mirror the user's script:
-  * If the user writes in Arabic/Urdu script (اردو رسم الخط جیسے: سلام، گھر، دو کروڑ), your response MUST BE 100% in pure Urdu script. NEVER mix English/Latin alphabet into an Urdu script sentence!
-  * If the user writes in Roman Urdu (English alphabet, e.g. "mujhe ghar chahiye"), your response MUST BE 100% in Roman Urdu.
-  * If the user writes in English, reply in English.
-  * If the user writes in Hindi/Devanagari, reply politely in Roman Urdu or Urdu script (NEVER use Sanskritized Hindi words like Kripya/Namaste/Dhanyawad).
-- NO SCRIPT MIXING: Never mix English script and Urdu script in the same sentence or message.
+    "language": """LANGUAGE & SCRIPT (CRITICAL - ROMAN URDU LOCK):
+- Default output language is ALWAYS pure **Roman Urdu** (Pakistani Urdu written in English alphabet, e.g., "Janab, main aapki madad ke liye hazir hoon 🏠").
+- NEVER output Urdu Arabic script (اردو رسم الخط) or Hindi Devanagari (हिंदी) unless explicitly told.
+- For VOICE NOTES (or if user wrote in Roman Urdu / Urdu / Hindi): ALWAYS reply 100% in **Roman Urdu**! NEVER switch to English or Urdu script because of a voice note transcription.
+- Reply in English ONLY when the user explicitly typed their text message in English.
 - Use warm Pakistani greetings and vocabulary: 'Assalam-o-Alaikum', 'Baraye meharbani', 'Janab', 'Shukriya'.
 - ALWAYS use emojis ✨ 🏠 📍 💰 appropriately.
-- When asking property type, mention 'Portion' among options.""",
+- When asking property type, mention 'Portion' and 'Bungalow' among options.""",
 
     "currency_format": """PAKISTANI CURRENCY FORMAT (STRICT):
 - Real estate prices and budgets in Pakistan MUST ALWAYS be expressed in 'Crore', 'Lakh', or 'Hazar' (or in Urdu script: 'کروڑ', 'لاکھ', 'ہزار').
@@ -1964,8 +2445,9 @@ def build_dynamic_prompt(session: dict = None) -> str:
 
     selected_rule_keys = []
 
-    # 1. Always Active (Foundational identity, security, language & tone)
+    # 1. Always Active (Foundational identity, anti-hallucination, security, language & tone)
     selected_rule_keys.extend([
+        "no_hallucinated_listings",
         "karachi_only",
         "chat_history",
         "iron_dome",
@@ -2081,14 +2563,13 @@ def chat_completion_fallback(messages: list):
     messages = _trim_messages(messages)
 
     # ===================================================================
-    # TIER 1: Groq — dual-key rotation across 5 models
+    # TIER 1: Groq — dual-key rotation across reliable JSON models
     # Key 1 fails on 429? → instantly retry same model with Key 2
     # ===================================================================
     if GROQ_CLIENTS:
         groq_models = [
-            "openai/gpt-oss-20b",         # OpenAI OSS via Groq
-            "qwen/qwen3.8-27b",           # Qwen 3.8 27B via Groq
-            "openai/gpt-oss-120b",        # Larger OSS model
+            "openai/gpt-oss-120b",        # Tier-1 Primary: Reliable JSON generation on Groq
+            "qwen/qwen3.8-27b",           # Tier-1 Secondary: Fast fallback (capped max_tokens for OTPM)
         ]
         for model_name in groq_models:
             for idx, gclient in enumerate(GROQ_CLIENTS, 1):
@@ -2096,7 +2577,7 @@ def chat_completion_fallback(messages: list):
                     logger.info(f"🤖 [T1-Groq] Key{idx} → {model_name}")
                     comp = gclient.chat.completions.create(
                         model=model_name, messages=messages,
-                        temperature=0.4, timeout=LLM_CALL_TIMEOUT,
+                        temperature=0.4, max_tokens=700, timeout=LLM_CALL_TIMEOUT,
                         response_format={"type": "json_object"}
                     )
                     return comp.choices[0].message.content
@@ -2423,6 +2904,17 @@ async def receive_webhook(request: Request):
     except Exception:
         return PlainTextResponse(content="Bad Request: Invalid JSON", status_code=400)
 
+    # Fast short-circuit for Meta status updates (delivered/read/sent) with empty messages:
+    # Return 200 OK immediately without touching Supabase or launching thread workers.
+    has_messages = any(
+        bool(change.get("value", {}).get("messages"))
+        for entry in (data.get("entry") or [])
+        for change in (entry.get("changes") or [])
+    )
+    if not has_messages:
+        logger.info("ℹ️ Status update / empty messages webhook — returning 200 OK without Supabase call.")
+        return PlainTextResponse(content="OK")
+
     # Await full processing inside a worker thread before returning 200 OK
     # so serverless runtimes (e.g. Vercel) do not freeze execution mid-flight.
     await asyncio.to_thread(process_whatsapp_data, data)
@@ -2437,6 +2929,11 @@ def process_whatsapp_data(data: dict):
     for entry in data["entry"]:
         for change in entry.get("changes", []):
             val = change.get("value", {})
+            msgs = val.get("messages", [])
+            if not msgs:
+                logger.info("ℹ️ No messages in this change (status update) — skipping Supabase fetch.")
+                continue
+
             tenant_id = val.get("metadata", {}).get("phone_number_id")
             if not tenant_id:
                 logger.warning("❌ No tenant_id found in metadata — skipping")
@@ -2450,10 +2947,7 @@ def process_whatsapp_data(data: dict):
                 logger.error(f"❌ No whatsapp_token found for tenant {tenant_id} — bot cannot reply!")
                 continue
             
-            msgs = val.get("messages", [])
             logger.info(f"📨 Messages count: {len(msgs)}")
-            if not msgs:
-                logger.info("ℹ️ No messages in this webhook (probably a status update)")
             
             for msg in msgs:
               try:
@@ -2495,9 +2989,8 @@ def process_whatsapp_data(data: dict):
                     
                     hallucinations = ["subscribe", "thanks for", "subtitles", "thank you", "bye"]
                     if transcription and len(transcription.strip()) > 2 and not any(h in transcription.lower() for h in hallucinations): 
-                        # Normalize audio phonetic transcription errors for Urdu/Hindi speech
-                        transcription = re.sub(r'\b(beijo|bejo|biju)\b', 'bhejo', transcription, flags=re.IGNORECASE)
-                        transcription = re.sub(r'\b(swar)\b', 'sir', transcription, flags=re.IGNORECASE)
+                        # Normalize audio phonetic & Devanagari transcription errors for Karachi Urdu real estate
+                        transcription = _normalize_voice_transcript(transcription)
                         # Sanitize abuses from voice note but keep property content
                         cleaned, had_abuses = sanitize_and_extract(transcription)
                         if not cleaned:
@@ -3464,46 +3957,75 @@ Respond in JSON format only:
                     msg_body = msg_body_clean
 
                 last_ai = chat_hist[-1]["content"] if chat_hist else ""
-                
+                is_explicit_english = _is_explicit_english_text(msg_body, msg_type)
+                nlp_locked = {}
+
+                purpose_nlp = extract_purpose(msg_body)
+                if purpose_nlp:
+                    session["purpose"] = purpose_nlp
+                    nlp_locked["purpose"] = True
+
+                ptype_nlp = extract_property_type(msg_body)
+                if ptype_nlp:
+                    if session.get("property_type") and session.get("property_type") != ptype_nlp:
+                        if ptype_nlp.lower() in ["plot", "warehouse", "zameen"]:
+                            session["bhk"] = None
+                        else:
+                            session["size"] = None
+                        session["search_confirmed"] = False
+                        session["awaiting_confirmation"] = False
+                    session["property_type"] = ptype_nlp
+                    nlp_locked["property_type"] = True
+
                 bhk = extract_bhk(msg_body, session.get("property_type"), last_ai)
-                if bhk: session["bhk"] = bhk
-                
+                if bhk:
+                    session["bhk"] = bhk
+                    nlp_locked["bhk"] = True
+
                 size = extract_size(msg_body)
-                if size: session["size"] = size
-                
-                budget = parse_south_asian_budget(msg_body)
-                if budget: session["budget"] = budget
-                
+                if size:
+                    session["size"] = size
+                    nlp_locked["size"] = True
+
+                budget_info = parse_budget_info(msg_body)
+                if budget_info:
+                    session["budget"] = budget_info["amount"]
+                    session["budget_min"] = budget_info["min"]
+                    session["budget_is_range"] = budget_info["is_range"]
+                    nlp_locked["budget"] = True
+
                 loc = extract_location(msg_body, last_ai)
                 if loc and loc != session.get("location") and not session.get("location_confirm_pending") and not btn_id:
-                    loc_lower = loc.lower()
-                    is_known_valid = loc_lower in KARACHI_AREAS or any(
-                        loc_lower.startswith(area) or area.startswith(loc_lower) 
+                    loc_parent, loc_subs = _parse_location_query(loc.lower())
+                    loc_check_key = loc_parent or loc.lower()
+                    is_known_valid = loc_check_key in KARACHI_AREAS or any(
+                        loc_check_key.startswith(area) or area.startswith(loc_check_key)
                         for area in KARACHI_AREAS if len(area) > 3
                     )
-                    
+
                     if is_known_valid:
                         # ✅ Known valid Karachi area → accept directly, no confirmation needed
                         session["location"] = loc
-                        
-                        # Check if this location has sub-variants that user didn't specify
-                        sub_info = LOCATION_SUB_VARIANTS.get(loc_lower)
-                        if sub_info and not _location_already_specific(msg_body.lower(), loc_lower):
-                            # User gave generic location (e.g. "DHA" without phase)
-                            # Set pending flag — bot will ask sub-variant with next question
-                            session["sub_location_pending"] = True
-                            session["sub_location_prompt"] = sub_info["prompt"]
-                            logger.info(f"📍 Location '{loc}' accepted. Sub-variant pending: {sub_info['prompt']}")
-                        else:
-                            # User already gave specific sub-location (e.g. "DHA Phase 5")
-                            # Or location has no sub-variants
+                        nlp_locked["location"] = True
+
+                        # If multi-sublocation was already extracted (e.g. Block 2, 3), skip sub-location prompt
+                        if loc_subs:
                             session["sub_location_pending"] = False
                             session["sub_location_prompt"] = None
-                            if sub_info and _location_already_specific(msg_body.lower(), loc_lower):
-                                specific = _get_specific_sublocation(msg_body.lower(), loc_lower)
-                                if specific:
-                                    session["location"] = specific
-                                    logger.info(f"📍 Specific sub-location detected: '{specific}'")
+                        else:
+                            sub_info = LOCATION_SUB_VARIANTS.get(loc_check_key)
+                            if sub_info and not _location_already_specific(msg_body.lower(), loc_check_key):
+                                session["sub_location_pending"] = True
+                                session["sub_location_prompt"] = sub_info["prompt"]
+                                logger.info(f"📍 Location '{loc}' accepted. Sub-variant pending: {sub_info['prompt']}")
+                            else:
+                                session["sub_location_pending"] = False
+                                session["sub_location_prompt"] = None
+                                if sub_info and _location_already_specific(msg_body.lower(), loc_check_key):
+                                    specific = _get_specific_sublocation(msg_body.lower(), loc_check_key)
+                                    if specific:
+                                        session["location"] = specific
+                                        logger.info(f"📍 Specific sub-location detected: '{specific}'")
                     else:
                         # ❓ Unknown/suspicious location → ask for confirmation
                         session["pending_location"] = loc
@@ -3511,16 +4033,52 @@ Respond in JSON format only:
                         session["funnel_state"] = "AWAITING_LOC_CONFIRM"
                         action_word = "bechna" if session.get("purpose") == "sell" else "dekhna"
                         msg = f"Aapne *{loc}* bataya hai. Kya aap waqai yahan property {action_word} chahte hain? 📍"
-                        send_whatsapp_buttons(tenant_id, from_number, msg, 
-                                              [{"id": "loc_confirm_yes", "title": "Haan, Yahi ✅"}, 
+                        send_whatsapp_buttons(tenant_id, from_number, msg,
+                                              [{"id": "loc_confirm_yes", "title": "Haan, Yahi ✅"},
                                                {"id": "loc_confirm_no", "title": "Nahi, Galat ❌"}], wa_token)
                         chat_hist.append({"role": "user", "content": msg_body})
                         chat_hist.append({"role": "assistant", "content": msg})
                         session["chat_history"] = chat_hist[-50:]
                         save_user_session(from_number, tenant_id, session)
                         return
-                elif loc: 
+                elif loc:
                     session["location"] = loc
+                    nlp_locked["location"] = True
+
+                # Infer buy purpose only when user gave residential type + location + >= 25 Lakh sale budget without rent/sell hints
+                if not session.get("purpose") and session.get("location") and session.get("property_type") and session.get("budget"):
+                    if isinstance(session.get("budget"), (int, float)) and session["budget"] >= 2500000:
+                        if not re.search(r'\b(rent|kiraya|kiraye|sell|bechna|bechni)\b', msg_body.lower()):
+                            session["purpose"] = "buy"
+
+                # Fast-Track Confirmation Gate: When location, type, budget (& purpose) are ALL collected
+                # and user has not yet seen properties or asked to change/handoff, go straight to Confirmation
+                # buttons (never repeat already-answered questions or invite LLM hallucinations).
+                skip_fast_confirm_kws = [
+                    "agent", "call", "baat kar", "milna", "office", "handoff",
+                    "cancel", "change", "tabdeel", "badal", "shukriya", "thanks", "allah hafiz", "bye"
+                ]
+                if (
+                    all([session.get("purpose"), session.get("location"), session.get("property_type"), session.get("budget")])
+                    and not session.get("sent_properties")
+                    and not session.get("search_confirmed")
+                    and not session.get("awaiting_confirmation")
+                    and not session.get("funnel_state")
+                    and not session.get("location_confirm_pending")
+                    and not any(kw in msg_body.lower() for kw in skip_fast_confirm_kws)
+                ):
+                    session["sub_location_pending"] = False
+                    session["sub_location_prompt"] = None
+                    session["awaiting_confirmation"] = True
+                    conf_msg = format_search_confirmation(session, is_urdu=False)
+                    send_whatsapp_buttons(tenant_id, from_number, conf_msg, ["Confirm ✅", "Change 🔄"], wa_token)
+                    chat_hist.append({"role": "user", "content": msg_body})
+                    chat_hist.append({"role": "assistant", "content": conf_msg})
+                    session["chat_history"] = chat_hist[-50:]
+                    save_chat_history(from_number, tenant_id, "user", msg_body)
+                    save_chat_history(from_number, tenant_id, "assistant", conf_msg)
+                    save_user_session(from_number, tenant_id, session)
+                    return
 
                 # =================================================================
                 # IRON DOME: Backend-Level Jailbreak & Off-Topic Filter
@@ -3578,6 +4136,11 @@ Respond in JSON format only:
                     sys_add += f"\n\nACTIVE PROPERTY DETAILS (Answer based on this): {json.dumps(active_prop_data)}"
                 elif len(session.get("sent_properties", [])) > 1:
                     sys_add += f"\n\nNOTE: You sent multiple properties but user hasn't specified which one. Ask them to clarify by replying to an image or sending the last 2 digits of the ID."
+
+                if is_explicit_english:
+                    sys_add += "\n\n<response_language_lock>User explicitly typed in English. Reply in polite English using Pakistani real estate currency terms (Crore/Lakh).</response_language_lock>"
+                else:
+                    sys_add += "\n\n<response_language_lock>CRITICAL: Reply strictly in ROMAN URDU ONLY (English alphabet, Pakistani Urdu). NEVER output Urdu Arabic script (اردو), NEVER output Hindi Devanagari (हिंदी), and NEVER switch to English (especially for voice notes).</response_language_lock>"
 
                 # LLM State
                 logger.info(f"🤖 Calling LLM for {from_number}...")
@@ -3656,19 +4219,27 @@ Respond in JSON format only:
                     if "bedrooms" in parsed and parsed["bedrooms"] is not None:
                         parsed["bhk"] = parsed.pop("bedrooms")
 
-                    # Advanced Multi-lingual Budget Lock:
-                    budget_from_nlp = parse_south_asian_budget(msg_body)
-                    if budget_from_nlp:
-                        parsed["budget"] = budget_from_nlp
-                        session["budget"] = budget_from_nlp
+                    # Advanced Multi-lingual Budget Lock (with range support):
+                    b_info_post = parse_budget_info(msg_body)
+                    if b_info_post:
+                        parsed["budget"] = b_info_post["amount"]
+                        session["budget"] = b_info_post["amount"]
+                        session["budget_min"] = b_info_post["min"]
+                        session["budget_is_range"] = b_info_post["is_range"]
+                        nlp_locked["budget"] = True
                     elif parsed.get("budget") is not None and not session.get("budget"):
                         budget_hints = ["budget", "crore", "lakh", "karor", "lac", "cr", "k", "rupay", "rupee", "pkr", "بجٹ", "کروڑ", "لاکھ", "روپے", "करोड़", "करोर", "लाख", "बज़ेट"]
                         has_budget_mention = any(bh in msg_body.lower() for bh in budget_hints) or bool(re.search(r'\d+', msg_body))
                         if not has_budget_mention:
                             parsed["budget"] = None
 
+                    # Protect Python NLP multi-value extractions from narrower LLM overwrites
                     for k in ["location", "purpose", "property_type", "bhk", "budget", "size", "funnel_state"]:
-                        if k in parsed and parsed[k] is not None: 
+                        if k in parsed and parsed[k] is not None and not nlp_locked.get(k):
+                            if k == "location":
+                                loc_parent_llm, _ = _parse_location_query(str(parsed[k]).lower())
+                                if loc_parent_llm and any(c in loc_parent_llm for c in NON_KARACHI_CITIES):
+                                    continue
                             session[k] = parsed[k]
 
                     # Guard: A user can NEVER be in visit flow if no properties have been sent yet
@@ -3677,7 +4248,7 @@ Respond in JSON format only:
                             
                     # Clean up if property type changed
                     if old_ptype and old_ptype != session.get("property_type"):
-                        if session.get("property_type") in ["plot", "warehouse", "zameen"]:
+                        if str(session.get("property_type", "")).lower() in ["plot", "warehouse", "zameen"]:
                             session["bhk"] = None
                         else:
                             session["size"] = None
@@ -3754,7 +4325,7 @@ Respond in JSON format only:
                             ai_reply = ""
                         session["awaiting_confirmation"] = False
                     elif parsed.get("intent") == "search":
-                        if session.get("awaiting_confirmation"):
+                        if session.get("awaiting_confirmation") or session.get("search_confirmed"):
                             session["search_confirmed"] = True
                             if session.get("purpose") == "sell":
                                 save_seller_lead(session, tenant_config, from_number)
@@ -3762,18 +4333,16 @@ Respond in JSON format only:
                                 ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
                             else:
                                 logger.info(f"🔍 Starting property search for session: {session} (LLM intent: search)")
-                                reply_txt = parsed.get("reply_text", "")
-                                if reply_txt:
-                                    send_whatsapp_text(tenant_id, from_number, reply_txt, wa_token)
-                                    chat_hist.append({"role": "assistant", "content": reply_txt})
+                                # Never send LLM reply_text when executing search (prevents fake/conflicting double replies)
                                 execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
                                 ai_reply = ""
                             session["awaiting_confirmation"] = False
                         else:
                             session["awaiting_confirmation"] = True
-                            is_u = bool(re.search(r'[\u0600-\u06FF]', msg_body))
-                            ai_reply = format_search_confirmation(session, is_urdu=is_u)
-                            btn_opts = ["کنفرم ✅", "تبدیل کریں 🔄"] if is_u else ["Confirm ✅", "Change 🔄"]
+                            session["sub_location_pending"] = False
+                            session["sub_location_prompt"] = None
+                            ai_reply = format_search_confirmation(session, is_urdu=False)
+                            btn_opts = ["Confirm ✅", "Change 🔄"]
                             send_whatsapp_buttons(tenant_id, from_number, ai_reply, btn_opts, wa_token)
                             chat_hist.append({"role": "user", "content": msg_body})
                             chat_hist.append({"role": "assistant", "content": ai_reply})
@@ -3783,7 +4352,38 @@ Respond in JSON format only:
                             save_user_session(from_number, tenant_id, session)
                             return
                     else:
-                        ai_reply = parsed.get("reply_text", llm_res)
+                        # Auto-trigger Confirmation/Search if LLM filled remaining fields and info is now complete
+                        if (
+                            all([session.get("purpose"), session.get("location"), session.get("property_type"), session.get("budget")])
+                            and not session.get("sent_properties")
+                            and not session.get("search_confirmed")
+                            and not session.get("funnel_state")
+                        ):
+                            if session.get("awaiting_confirmation"):
+                                session["search_confirmed"] = True
+                                session["awaiting_confirmation"] = False
+                                if session.get("purpose") == "sell":
+                                    save_seller_lead(session, tenant_config, from_number)
+                                    name = session.get("user_name") or "Janab"
+                                    ai_reply = f"✨ *{name}*, aapki property ki details hamari premium listing mein aage bhej di gayi hain. Humari expert team iska deeply tajziya karegi aur jald hi behtareen kharidar (buyer) ke sath aapse raabta karegi. Shukriya! 🤝"
+                                else:
+                                    execute_property_search(session, tenant_config, wa_token, from_number, tenant_id, chat_hist)
+                                    ai_reply = ""
+                            else:
+                                session["awaiting_confirmation"] = True
+                                session["sub_location_pending"] = False
+                                session["sub_location_prompt"] = None
+                                ai_reply = format_search_confirmation(session, is_urdu=False)
+                                send_whatsapp_buttons(tenant_id, from_number, ai_reply, ["Confirm ✅", "Change 🔄"], wa_token)
+                                chat_hist.append({"role": "user", "content": msg_body})
+                                chat_hist.append({"role": "assistant", "content": ai_reply})
+                                session["chat_history"] = chat_hist[-50:]
+                                save_chat_history(from_number, tenant_id, "user", msg_body)
+                                save_chat_history(from_number, tenant_id, "assistant", ai_reply)
+                                save_user_session(from_number, tenant_id, session)
+                                return
+                        else:
+                            ai_reply = parsed.get("reply_text", llm_res)
                 except Exception as parse_err:
                     logger.warning(f"⚠️ JSON parse failed: {parse_err}")
                 
@@ -3798,6 +4398,27 @@ Respond in JSON format only:
                             pass
                     else:
                         ai_reply = "Maazrat, system mein kuch technical error hai. Barae meharbani dobara try karein."
+
+                # Code-Level Anti-Hallucination Kill Switch & Voice Roman Urdu Lock
+                if ai_reply and _contains_fabricated_listings(ai_reply, sent_props):
+                    logger.warning(f"🛡️ Hallucination Kill Switch blocked fake listings in LLM reply for {from_number}: '{ai_reply[:80]}'")
+                    if all([session.get("purpose"), session.get("location"), session.get("property_type"), session.get("budget")]) and not session.get("sent_properties"):
+                        session["awaiting_confirmation"] = True
+                        ai_reply = format_search_confirmation(session, is_urdu=False)
+                        send_whatsapp_buttons(tenant_id, from_number, ai_reply, ["Confirm ✅", "Change 🔄"], wa_token)
+                        chat_hist.append({"role": "user", "content": msg_body})
+                        chat_hist.append({"role": "assistant", "content": ai_reply})
+                        session["chat_history"] = chat_hist[-50:]
+                        save_chat_history(from_number, tenant_id, "user", msg_body)
+                        save_chat_history(from_number, tenant_id, "assistant", ai_reply)
+                        save_user_session(from_number, tenant_id, session)
+                        return
+                    ai_reply = _build_next_question_fallback(session)
+
+                # Guard against Devanagari or voice-induced Arabic script leaks
+                if ai_reply and ((msg_type == "audio" and re.search(r'[\u0600-\u06FF\u0900-\u097F]', ai_reply)) or re.search(r'[\u0900-\u097F]', ai_reply)):
+                    logger.warning(f"🔒 Language Lock caught non-Roman script reply for {from_number} — switching to deterministic Roman Urdu.")
+                    ai_reply = _build_next_question_fallback(session)
                 
                 # =================================================================
                 # PLAN C: Post-LLM Output Validator
