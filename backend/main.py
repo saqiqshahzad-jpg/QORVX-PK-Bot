@@ -262,6 +262,53 @@ def download_audio_and_transcribe(audio_id: str, token: str):
 # =========================================================================================
 # LANGUAGE LOCK, VOICE NORMALIZATION & ANTI-HALLUCINATION HELPERS
 # =========================================================================================
+_URDU_DIGIT_TRANS = str.maketrans(
+    "\u06f0\u06f1\u06f2\u06f3\u06f4\u06f5\u06f6\u06f7\u06f8\u06f9"
+    "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669",
+    "01234567890123456789"
+)
+
+
+def _normalize_script_digits(text: str) -> str:
+    """Convert Urdu/Extended Arabic-Indic (۰-۹) and Arabic-Indic (٠-٩) digits to ASCII 0-9."""
+    return text.translate(_URDU_DIGIT_TRANS) if text else ""
+
+
+_VOICE_URDU_REWRITES = [
+    (r'(?<!\w)گلشن(?:\s*[-–]?\s*(?:اے|ای|ئے)\s*[-–]?\s*|[\s\u0650-]+)اقبال(?!\w)', 'Gulshan-e-Iqbal'),
+    (r'(?<!\w)گلشن(?!\w)(?!\s*(?:[\u0650-]*(?:\s*(?:اے|ای|ئے)\s*)?)?(?:حدید|معمار|جمال|غازی|رومی|ملیر|بہار|عثمان|بنیر)(?!\w))', 'Gulshan-e-Iqbal'),
+    (r'(?<!\w)گلزار(?:\s*[-–]?\s*(?:اے|ای|ئے)\s*[-–]?\s*|[\s\u0650-]+)ہجری(?!\w)', 'Gulzar-e-Hijri'),
+    (r'(?<!\w)گلستان(?:\s*[-–]?\s*(?:اے|ای|ئے)\s*[-–]?\s*|[\s\u0650-]+)جوہر(?!\w)', 'Gulistan-e-Johar'),
+    (r'(?<!\w)بحریہ[\s\u0650-]+ٹا[ؤو]ن(?!\w)', 'Bahria Town'),
+    (r'(?<!\w)کلفٹن(?!\w)', 'Clifton'),
+    (r'(?<!\w)ڈیفنس(?!\w)', 'Defence'),
+    (r'(?<!\w)(?:بلوک|بلاک)(?!\w)', 'Block'),
+    (r'(?<!\w)فیز(?!\w)', 'Phase'),
+    (r'(?<!\w)سیکٹر(?!\w)', 'Sector'),
+    (r'(?<!\w)پریسنٹ(?!\w)', 'Precinct'),
+    (r'(?<!\w)ون(?!\w)', '1'),
+    (r'(?<!\w)ٹو(?!\w)', '2'),
+    (r'(?<!\w)تھری(?!\w)', '3'),
+    (r'(?<!\w)فور(?!\w)', '4'),
+    (r'(?<!\w)(?:فائیو|فائو)(?!\w)', '5'),
+    (r'(?<!\w)(?:بینگلو|بنگلہ|بنگلو|بنگلے)(?!\w)', 'Bungalow'),
+    (r'(?<!\w)پورشن(?!\w)', 'Portion'),
+    (r'(?<!\w)فلیٹ(?!\w)', 'Flat'),
+    (r'(?<!\w)پلاٹ(?!\w)', 'Plot'),
+    (r'(?<!\w)(?:کمرے|کمروں)(?!\w)', 'rooms'),
+    (r'(?<!\w)کروڑ(?!\w)', 'Crore'),
+    (r'(?<!\w)لاکھ(?!\w)', 'Lakh'),
+    (r'(?<!\w)ہزار(?!\w)', 'Hazar'),
+    (r'(?<!\w)(?:خریدنا|خریدنی|خریدنے)(?!\w)', 'kharidna'),
+    (r'(?<!\w)(?:کرایہ|کرائے|کرایے)(?!\w)', 'rent'),
+    (r'(?<!\w)(?:بیچنا|بیچنی)(?!\w)', 'bechna'),
+    (r'(?<!\w)سے(?!\w)', 'se'),
+    (r'(?<!\w)یا(?!\w)', 'ya'),
+    (r'(?<!\w)اور(?!\w)', 'aur'),
+    (r'(?<!\w)میں(?!\w)', 'mein'),
+    (r'(?<!\w)(?:چاہیے|چاہیئے|چاہئے)(?!\w)', 'chahiye'),
+]
+
 _VOICE_DEVANAGARI_REWRITES = [
     (r'गुलशन[\s-]*ए[\s-]*इकबाल|गुलशन', 'Gulshan-e-Iqbal'),
     (r'गुलज़ार[\s-]*ए[\s-]*हिजरी|गुलजार[\s-]*ए[\s-]*हिजरी', 'Gulzar-e-Hijri'),
@@ -293,13 +340,16 @@ _VOICE_DEVANAGARI_REWRITES = [
 
 
 def _normalize_voice_transcript(text: str) -> str:
-    """Normalize Whisper phonetic artifacts and accidental Devanagari real-estate terms."""
+    """Normalize Whisper phonetic artifacts, Urdu/Arabic numerals, and Urdu/Devanagari real-estate terms."""
     if not text:
         return ""
-    out = re.sub(r'\b(beijo|bejo|biju)\b', 'bhejo', text, flags=re.IGNORECASE)
+    out = _normalize_script_digits(text)
+    out = re.sub(r'\b(beijo|bejo|biju)\b', 'bhejo', out, flags=re.IGNORECASE)
     out = re.sub(r'\b(swar)\b', 'sir', out, flags=re.IGNORECASE)
     out = re.sub(r'\bpunjabi\s+saudagar\b', 'Punjabi Saudagaran', out, flags=re.IGNORECASE)
     out = re.sub(r'\bgulzar[\s-]+e[\s-]+hijri\b', 'Gulzar-e-Hijri', out, flags=re.IGNORECASE)
+    for pat, repl in _VOICE_URDU_REWRITES:
+        out = re.sub(pat, repl, out)
     for pat, repl in _VOICE_DEVANAGARI_REWRITES:
         out = re.sub(pat, repl, out)
     return re.sub(r'\s+', ' ', out).strip()
@@ -542,6 +592,26 @@ _SUB_SOCIETY_TO_PARENT = {
 }
 
 
+_GULSHAN_IQBAL_BARE_RE = re.compile(
+    r'(?<![a-z0-9])gulshan(?![a-z0-9])'
+    r'(?!\s*(?:[-\u2013]\s*|\s+)e(?:\s*[-\u2013]\s*|\s+)(?!iqbal\b)[a-z]+)'
+    r'(?!\s+(?:hadeed|maymar|jamal|ghazi|roomi|malir|bihar|osman|surjani|buner|bahar|zealpak|umair)\b)'
+)
+_DHA_PLAIN_RE = re.compile(r'(?<![a-z0-9])dha(?!\s+city\b)(?![a-z0-9])')
+
+
+def _match_area_token(token: str, text: str) -> bool:
+    """Word-boundary area matcher; ensures bare 'gulshan' matches only Gulshan-e-Iqbal, never Hadeed/Maymar/Jamal/etc."""
+    tok = (token or "").lower().strip()
+    if not tok or not text:
+        return False
+    if tok == "gulshan":
+        return bool(_GULSHAN_IQBAL_BARE_RE.search(text))
+    if tok == "dha":
+        return bool(_DHA_PLAIN_RE.search(text))
+    return bool(re.search(rf'(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])', text))
+
+
 def _expand_area_aliases(area: str) -> set:
     area_low = (area or "").lower().strip()
     if not area_low:
@@ -616,10 +686,7 @@ def _match_location_row(parent_area: str, sub_tokens: list, r_society: str, r_ph
         if parent_low in {"dha", "defence", "defense", "defens"} and ("dha city" in comb or re.search(r'\bdck\b', comb)):
             return False
         parent_aliases = _expand_area_aliases(parent_low)
-        parent_ok = any(
-            re.search(rf'(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])', comb)
-            for a in parent_aliases
-        )
+        parent_ok = any(_match_area_token(a, comb) for a in parent_aliases)
         if not parent_ok:
             return False
     if sub_tokens:
@@ -734,27 +801,64 @@ def _match_bhk(bhk_filter, row_bhk) -> bool:
     return False
 
 
-def _extract_sub_location_numbers(text: str, allow_bare: bool = False) -> list:
-    """Extract numeric Block/Phase/Sector numbers (e.g. 'Block 13-D' -> [13], 'Phase 5' -> [5])."""
+_SUB_PREFIX_CANON = {
+    "blk": "block",
+    "block": "block",
+    "ph": "phase",
+    "phase": "phase",
+    "sec": "sector",
+    "sector": "sector",
+    "precinct": "precinct",
+    "no": "no",
+    "no.": "no",
+}
+
+
+def _extract_sub_location_pairs(text: str, allow_bare: bool = False) -> list:
+    """Extract [(prefix_or_none, num), ...] pairs (e.g. 'Block 13-D' -> [('block', 13)], 'Phase 5' -> [('phase', 5)])."""
     if not text:
         return []
     low = str(text).lower().strip()
-    nums = [int(m) for m in re.findall(r'\b(?:block|phase|sector|precinct|sec|blk|ph|no\.?)\s*[-a-z]*?(\d+)', low)]
-    if not nums and allow_bare:
-        nums = [int(m) for m in re.findall(r'\b(\d+)\b', low)]
-    return nums
+    pairs = []
+    for raw_pref, num_str in re.findall(r'\b(block|phase|sector|precinct|sec|blk|ph|no\.?)\s*[-a-z]*?(\d+)', low):
+        canon_pref = _SUB_PREFIX_CANON.get(raw_pref.rstrip("."), raw_pref.rstrip("."))
+        pairs.append((canon_pref, int(num_str)))
+    if not pairs and allow_bare:
+        pairs = [(None, int(m)) for m in re.findall(r'\b(\d+)\b', low)]
+    return pairs
 
 
-def _row_block_distance(row_society: str, row_phase: str, target_nums: list) -> float:
-    """Return min numeric distance abs(row_num - target_num) for closest-block sorting."""
+def _extract_sub_location_numbers(text: str, allow_bare: bool = False) -> list:
+    """Extract numeric Block/Phase/Sector numbers (e.g. 'Block 13-D' -> [13], 'Phase 5' -> [5])."""
+    return [num for _, num in _extract_sub_location_pairs(text, allow_bare=allow_bare)]
+
+
+def _row_block_distance(row_society: str, row_phase: str, target_nums: list, target_prefixes: set = None) -> float:
+    """Return min numeric distance abs(row_num - target_num) with prefix consistency (Block != Phase)."""
     if not target_nums:
         return 0.0
-    row_nums = _extract_sub_location_numbers(row_phase, allow_bare=True)
-    if not row_nums:
-        row_nums = _extract_sub_location_numbers(row_society, allow_bare=False)
-    if not row_nums:
+    explicit_pairs = _extract_sub_location_pairs(f"{row_phase or ''} {row_society or ''}", allow_bare=False)
+    row_pairs = explicit_pairs if explicit_pairs else _extract_sub_location_pairs(row_phase, allow_bare=True)
+    if not row_pairs:
         return 9999.0
-    return float(min(abs(rn - tn) for rn in row_nums for tn in target_nums))
+
+    norm_targets = {
+        _SUB_PREFIX_CANON.get(str(p).lower().rstrip("."), str(p).lower().rstrip("."))
+        for p in (target_prefixes or ())
+        if p
+    }
+    if not norm_targets:
+        return float(min(abs(rn - tn) for _, rn in row_pairs for tn in target_nums))
+
+    best = 9999.0
+    for r_pref, rn in row_pairs:
+        diff = float(min(abs(rn - tn) for tn in target_nums))
+        if r_pref is not None and r_pref not in norm_targets:
+            # Explicit prefix mismatch (e.g., user asked for Block, row has Phase): never score 0.0
+            diff = 5000.0 + diff
+        if diff < best:
+            best = diff
+    return best
 
 
 # =========================================================================================
@@ -1105,7 +1209,9 @@ class GoogleSheetCRM:
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
         parent_area, sub_tokens = _parse_location_query(location) if location else ("", [])
         effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
-        near_target_nums = _extract_sub_location_numbers(" ".join(sort_near_sub_tokens), allow_bare=True) if sort_near_sub_tokens else []
+        near_target_pairs = _extract_sub_location_pairs(" ".join(sort_near_sub_tokens), allow_bare=True) if sort_near_sub_tokens else []
+        near_target_nums = [num for _, num in near_target_pairs]
+        near_target_prefixes = {pref for pref, _ in near_target_pairs if pref}
         try:
             records = self._get_records()
             candidates = []
@@ -1146,7 +1252,7 @@ class GoogleSheetCRM:
                 if (not prop_id or prop_id == "N/A") and sig_val in exclude_signatures:
                     continue
 
-                dist = _row_block_distance(r_society, r_phase, near_target_nums) if near_target_nums else 0.0
+                dist = _row_block_distance(r_society, r_phase, near_target_nums, target_prefixes=near_target_prefixes) if near_target_nums else 0.0
                 candidates.append((dist, idx, formatted_p))
                 if not near_target_nums and len(candidates) >= limit:
                     break
@@ -1162,7 +1268,9 @@ class GoogleSheetCRM:
         exclude_ids = [str(x).strip() for x in (exclude_ids or []) if str(x).strip() and str(x).strip() != "N/A"]
         exclude_signatures = [str(x).strip().lower() for x in (exclude_signatures or []) if str(x).strip()]
         parent_area, sub_tokens = _parse_location_query(location) if location else ("", [])
-        target_nums = _extract_sub_location_numbers(" ".join(sub_tokens), allow_bare=True) if sub_tokens else _extract_sub_location_numbers(location, allow_bare=False)
+        target_pairs = _extract_sub_location_pairs(" ".join(sub_tokens), allow_bare=True) if sub_tokens else _extract_sub_location_pairs(location, allow_bare=False)
+        target_nums = [num for _, num in target_pairs]
+        target_prefixes = {pref for pref, _ in target_pairs if pref}
         bhk_range = _parse_bhk_filter(bhk)
         effective_budget = int(budget * 1.15) if (budget and budget_is_range) else budget
         # Relax +25% ceiling over original stated budget (avoid compounding on +15% range buffer)
@@ -1205,8 +1313,8 @@ class GoogleSheetCRM:
                         parent_scheme = _SUB_SOCIETY_TO_PARENT.get(loc_lower)
                         if parent_scheme:
                             scheme_loc_ok = _match_location_row(parent_scheme.lower(), [], r_society, r_phase, r_city)
-                        user_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in loc_lower for a in areas)]
-                        prop_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(a in r_comb_loc for a in areas)]
+                        user_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(_match_area_token(a, loc_lower) for a in areas)]
+                        prop_clusters = [c_name for c_name, areas in LOCATION_CLUSTERS.items() if any(_match_area_token(a, r_comb_loc) for a in areas)]
                         cluster_loc_ok = bool(set(user_clusters) & set(prop_clusters))
                         if not scheme_loc_ok and not cluster_loc_ok:
                             continue
@@ -1282,7 +1390,7 @@ class GoogleSheetCRM:
                 if not failed_constraints:
                     continue
 
-                block_dist = _row_block_distance(r_society, r_phase, target_nums) if parent_loc_ok else 9999.0
+                block_dist = _row_block_distance(r_society, r_phase, target_nums, target_prefixes=target_prefixes) if parent_loc_ok else 9999.0
                 other_misses = int(type_missed) + int(budget_missed) + int(bhk_missed)
 
                 if not area_missed and sub_missed and other_misses == 0:
@@ -1685,7 +1793,9 @@ def execute_property_search(session, tenant_config, wa_token, from_number, tenan
         caption = f"*{title}*\n📍 Loc: {loc}\n💰 Demand: {price}\n"
         if bhk_val and str(bhk_val).strip() != "" and str(bhk_val).strip() != "None":
             caption += f"🛏️ Bedrooms: {bhk_val}\n"
-        caption += f"📝 {desc}\n🆔 (ID: {prop_id})"
+        caption += f"📝 {desc}"
+        if prop_id and str(prop_id).strip().upper() != "N/A":
+            caption += f"\n🆔 (ID: {prop_id})"
         
         if extra_count > 0:
             caption += f"\n\n*(💡 Aapki requirements ke mutabiq {extra_count} mazeed options available hain)*"
@@ -1904,18 +2014,19 @@ def _unit_multiplier(unit: str) -> int:
 
 
 def parse_budget_info(text: str):
-    """Parse single or range South Asian budgets (e.g. '5-6 Crore', '5 se 6 crore', '2 crore').
+    """Parse single or range South Asian budgets (e.g. '5-6 Crore', '5 se 6 crore', '2 crore', 'پانچ سے چھ کروڑ').
     Returns dict {'amount': upper_int, 'min': lower_int|None, 'is_range': bool} or None.
     """
     if not text:
         return None
-    text_clean = text.lower().replace(",", "")
+    text_clean = _normalize_script_digits(text).lower().replace(",", "")
     all_units = CRORE_WORDS + LAKH_WORDS + HAZAR_WORDS + MILLION_WORDS
     units_pattern = '|'.join(re.escape(u) for u in sorted(all_units, key=len, reverse=True))
+    range_sep = r'(?:-|–|—|\bto\b|\bse\b|\bya\b|\bor\b|(?<!\w)(?:سے|یا|تا)(?!\w))'
 
     # 1a. Range with two units: e.g. "5 crore se 6 crore" / "5 cr - 6 cr"
     two_unit_range = re.search(
-        rf'(\d*\.\d+|\d+)\s*({units_pattern})\s*(?:-|–|—|\bto\b|\bse\b|\bya\b)\s*(\d*\.\d+|\d+)\s*({units_pattern})\b',
+        rf'(\d*\.\d+|\d+)\s*({units_pattern})\s*{range_sep}\s*(\d*\.\d+|\d+)\s*({units_pattern})(?!\w)',
         text_clean
     )
     if two_unit_range:
@@ -1926,7 +2037,7 @@ def parse_budget_info(text: str):
 
     # 1b. Range with trailing unit: e.g. "5-6 crore", "5 se 6 crore", "5 to 6 cr", "50-60 lakh"
     digit_range = re.search(
-        rf'(\d*\.\d+|\d+)\s*(?:-|–|—|\bto\b|\bse\b|\bya\b)\s*(\d*\.\d+|\d+)\s*({units_pattern})\b',
+        rf'(\d*\.\d+|\d+)\s*{range_sep}\s*(\d*\.\d+|\d+)\s*({units_pattern})(?!\w)',
         text_clean
     )
     if digit_range:
@@ -1936,10 +2047,10 @@ def parse_budget_info(text: str):
         lo, hi = int(min(v1, v2)), int(max(v1, v2))
         return {"amount": hi, "min": lo, "is_range": lo != hi}
 
-    # 1c. Word-number range with trailing unit: e.g. "panch se che crore" / "do ya teen crore"
+    # 1c. Word-number range with trailing unit: e.g. "panch se che crore" / "پانچ سے چھ کروڑ"
     word_keys = '|'.join(re.escape(k) for k in sorted(WORD_TO_NUM.keys(), key=len, reverse=True))
     word_range = re.search(
-        rf'\b({word_keys})\s+(?:se|to|ya|or|-)\s+({word_keys})\s+({units_pattern})\b',
+        rf'(?<!\w)({word_keys})\s+{range_sep}\s+({word_keys})\s+({units_pattern})(?!\w)',
         text_clean
     )
     if word_range:
@@ -1965,7 +2076,7 @@ def parse_budget_info(text: str):
         return {"amount": amt, "min": None, "is_range": False}
 
     # 4. Raw digit range (e.g. "50000-60000") or single raw digits
-    raw_range = re.search(r'\b(\d{5,10})\s*(?:-|–|to|se)\s*(\d{5,10})\b', text_clean)
+    raw_range = re.search(rf'\b(\d{{5,10}})\s*{range_sep}\s*(\d{{5,10}})\b', text_clean)
     if raw_range:
         v1, v2 = int(raw_range.group(1)), int(raw_range.group(2))
         return {"amount": max(v1, v2), "min": min(v1, v2), "is_range": v1 != v2}
